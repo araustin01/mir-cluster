@@ -200,6 +200,12 @@ After deploying Ollama, you can access it via:
    microk8s start
    ```
 
+## Secrets
+
+Credential manifests live in `definitions/secrets/`, which is gitignored: the shape and the inventory
+are documented, the values are not in git. `docs/SECRETS.md` holds the rule, what is on the cluster,
+how to rotate one, and the one tracked exception that is waiting on a root-owned directory.
+
 ## Directory Structure
 
 ```
