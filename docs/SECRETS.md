@@ -129,6 +129,40 @@ Renewal timing, re-read rather than inherited from the note above: the Certifica
 2027-01-28 and cert-manager asks to renew a third of the lifetime ahead of that, so the next DNS-01
 challenge lands near **2026-12-29**. The credential is in place before it.
 
+## The ghcr pull credential, as rotated (2026-12-14)
+
+All three `ghcr-secret` objects were updated **in place** on 2026-12-14 to a classic PAT created that day
+for read-only package access. `definitions/secrets/ghcr-secret.yml` and the three live objects
+(`discord-bots`, `minecraft`, `web-services`) now hold the **same** credential. It is identified here by
+GitHub's own display form - the last four characters, `f62u` - and by `sha256[:12]` over the PAT bytes,
+`d35ab9e307ee`; the value itself is never written into this repository.
+
+What was measured after the change, in that order:
+
+- With that credential, `GET https://ghcr.io/token?scope=repository:<pkg>:pull` mints a scoped token for
+  both private packages the cluster names - `araustin01/smplive-bot` and `araustin01/mir-registry`
+  (HTTP 200 for each). That is the registry protocol path, not the kubelet path.
+- The kubelet path, which is the one that matters: a `restart=Never` pod in `discord-bots` with
+  `imagePullPolicy: Always` and `imagePullSecrets: [ghcr-secret]`, pulling
+  `ghcr.io/araustin01/smplive-bot:latest`, reached **Succeeded** and printed the expected line. Its status
+  was read **before** the pod was deleted; the pod is gone.
+- No other registry credential exists on this cluster: `get secrets -A` returns exactly three
+  `kubernetes.io/dockerconfigjson` Secrets - the three named above, all identical - **no** ServiceAccount
+  declares `imagePullSecrets`, and the only workload that does is `discord-bots/smplive-deployment`.
+  `web-services/pds` pulls a public image and needs no credential at all.
+
+Two cautions this file previously lacked, both of which caused a wrong claim on 2026-12-14:
+
+- A Secret object's **creation timestamp says nothing about the credential's age.** `apply` rewrites the
+  `data` in place, so `creationTimestamp: 2024-12-06` sat on top of a token created in December 2026.
+  Never date a token from the object that holds it - read the token, or ask.
+- The credential that this one replaced is not recorded anywhere, by design, so its revocation cannot be
+  re-tested from this box. What can be measured is that nothing on this cluster references any pull
+  credential other than `…f62u`, and that one works.
+
+The host's **push** credential is separate, lives outside this repository, and is covered in
+`notes/workflow.md`.
+
 ## Not this rule
 
 `definitions/configs/` is gitignored by the same line and holds env and ConfigMap values that are not
