@@ -1,0 +1,15 @@
+# Storage for Self-hosted LiveSync (Obsidian) CouchDB backend.
+# Uses the cluster default StorageClass (microk8s-hostpath, reclaimPolicy: Delete).
+# NOTE: Delete means the PVC going away destroys the sync history — take a
+# couchdb-backup / copy of /opt/couchdb/data before removing this claim.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: alice
+  name: livesync-couchdb-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi

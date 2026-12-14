@@ -1,0 +1,129 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: alice
+  name: livesync-couchdb
+  labels:
+    app: livesync-couchdb
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: livesync-couchdb
+  template:
+    metadata:
+      labels:
+        app: livesync-couchdb
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        # the couchdb image runs its server as the unprivileged "couchdb" user
+        # (uid 25521) after the entrypoint drops privileges; fsGroup makes the
+        # hostpath volume group-writable for it
+        fsGroup: 25521
+      # Why this shape (all three failure modes were observed here on 2026-11-25):
+      #  * mounting the ConfigMap as a *directory* at /opt/couchdb/etc/local.d is
+      #    read-only -> entrypoint dies at `touch local.d/docker.ini`.
+      #  * mounting it as a single read-only file (subPath) while running as root
+      #    -> entrypoint's `find /opt/couchdb ... -exec chown -f ... +` fails on
+      #    that read-only bind mount, and with `set -e` the container exits 1
+      #    with no output at all.
+      #  * forcing runAsUser:25521 skips that chown block but also skips the
+      #    image's own ownership fixes; and the image aborts outright if no admin
+      #    account is configured ("Admin Party" error).
+      # So: an init container copies the ini into a *writable* emptyDir that is
+      # mounted as local.d, and the container runs as the image expects (root ->
+      # su-exec couchdb), with COUCHDB_USER/COUCHDB_PASSWORD supplying the admin.
+      initContainers:
+        - name: seed-config
+          image: couchdb:3.4.3
+          command:
+            - sh
+            - -c
+            - |
+              echo "data dir at start:"; ls -la /opt/couchdb/data
+              cp /template/10-livesync.ini /config/10-livesync.ini
+              chmod 644 /config/10-livesync.ini
+              echo "seeded:"; ls -la /config; head -3 /config/10-livesync.ini
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: false
+          volumeMounts:
+            - name: config-template
+              mountPath: /template/10-livesync.ini
+              subPath: 10-livesync.ini
+            - name: etc-local-d
+              mountPath: /config
+            - name: data
+              mountPath: /opt/couchdb/data
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      containers:
+        - name: couchdb
+          image: couchdb:3.4.3
+          ports:
+            - name: couchdb
+              containerPort: 5984
+          env:
+            - name: COUCHDB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: livesync-couchdb-credentials
+                  key: username
+            - name: COUCHDB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: livesync-couchdb-credentials
+                  key: password
+            - name: COUCHDB_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: livesync-couchdb-credentials
+                  key: cookie_secret
+          readinessProbe:
+            # require_valid_user=true makes /_up answer 401, so an unauthenticated
+            # HTTP probe can never go green here. TCP is the honest probe; the
+            # authenticated /_up check is done from outside (verify.sh).
+            tcpSocket:
+              port: 5984
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 5984
+            initialDelaySeconds: 120
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: data
+              mountPath: /opt/couchdb/data
+            # writable emptyDir seeded by the init container - see the note above
+            - name: etc-local-d
+              mountPath: /opt/couchdb/etc/local.d
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: livesync-couchdb-pvc
+        - name: config-template
+          configMap:
+            name: livesync-couchdb-config
+        - name: etc-local-d
+          emptyDir: {}

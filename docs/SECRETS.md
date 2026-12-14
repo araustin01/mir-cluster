@@ -27,23 +27,58 @@ The ghcr file deliberately carries no `namespace:` key: one file, applied into e
 
 ## To rotate a credential
 
-1. Edit the file in place under `definitions/secrets/`. Do not commit it, and do not move it back.
+1. Edit the file in place under `definitions/secrets/`. Do not commit it.
+   (There used to be one exception, `definitions/cert-manager/cloudflare-api-token-secret.yml`. It moved
+   into this directory on 2026-12-14 once the directory was writable; the live object was never touched,
+   and no tracked manifest declares a Secret now. Scope the pattern to manifests when you check, or the
+   rule matches this document's own prose:
+   `git ls-files '*.yml' '*.yaml' | xargs grep -l "kind: *Secret"`.)
 2. Apply it: `microk8s kubectl apply -n <ns> -f definitions/secrets/<file>` - once per namespace for
    the ghcr file.
 3. Verify the object changed before claiming the rotation worked:
-   - pull Secret - read it back: `microk8s kubectl -n discord-bots get secret ghcr-secret -o
-     jsonpath="{.data.\.dockerconfigjson}" | base64 -d`. A pull only happens when a pod starts;
-     `smplive-deployment` is `imagePullPolicy: Always`, so `rollout restart` is the honest test - it
-     restarts the bot, so that is an operator call.
-   - `cloudflare-api-token-secret` - `microk8s kubectl -n cert-manager get clusterissuer
-     letsencrypt-prod -o wide` should report Ready=True. Certificates here carry 15-year lifetimes
-     (D30 in the Estuary plan), so no renewal is scheduled; the token matters at the next issuance.
+   - pull Secret - read it back and compare a hash of the credential with the old one, so that kubectl's
+     `configured` is not mistaken for "carries the new value":
+     `microk8s kubectl -n discord-bots get secret ghcr-secret -o jsonpath="{.data.\.dockerconfigjson}"
+     | base64 -d`. A pull only happens when a pod starts, and `rollout restart` of `smplive-deployment`
+     interrupts the bot. The cheap honest test is a throwaway pod in the namespace you care about:
+     `microk8s kubectl -n <ns> run pull-test --image=<a private image that namespace may pull>
+     --image-pull-policy=Always --restart=Never --overrides='{"spec":{"imagePullSecrets":[{"name":"ghcr-secret"}]}}' -- true`
+     then read `Succeeded` from its status and delete it. Done for all three namespaces on 2026-12-14.
+     Do not conclude anything from a hand-rolled `GET https://ghcr.io/v2/...`: the registry accepts that
+     only with a Bearer token minted at `https://ghcr.io/token?service=ghcr.io`, and that exchange began
+     returning 401 for a credential that was pulling fine in the same minute (`api.github.com/user` 200,
+     a `restart=Never` pod with `imagePullPolicy: Always` reaching `Succeeded`). Measured 2026-12-14.
+     The pod is the check; the raw registry call is not.
+   - `cloudflare-api-token-secret` - `microk8s kubectl get clusterissuer letsencrypt-prod -o
+     jsonpath="{.status}"` should report Ready=True. This credential is not dormant; measured 2026-12-14:
+     `kube-system/kubernetes-dashboard-certs` (CN `k8s.alexraustin.com`) names this ClusterIssuer, the
+     issuer's solver is `dns01.cloudflare` reading this Secret, and the Certificate's measured validity is
+     2026-10-30 to 2027-01-28, so cert-manager tries to renew near 2026-12-29. A revoked token fails
+     that renewal quietly; the Certificate only becomes a visible problem on 2027-01-28.
 4. Revoking the old value at the provider is a separate act, and it opens a window: any pod that has
    to pull between the revoke and step 2 fails. Measured consumers today: `smplive-deployment`
    (Always, `ghcr.io/araustin01/smplive-bot:latest`) and nothing else running - the minecraft and
    `alexraustin-com` manifests that reference the Secret are not deployed, and the only other ghcr
    image on the node (`web-services/pds`, `ghcr.io/bluesky-social/pds:0.4.5027`) is public, pinned,
    and declares no pull Secret.
+
+## What history already exposes
+
+This repository is **public** (measured 2026-12-14: `github.com/araustin01/mir-registry` and its
+`info/refs?service=git-upload-pack` both answer anonymously). Walking every revision that touched
+`definitions/cert-manager/cloudflare-api-token-secret.yml` and decoding the value in each: the
+Cloudflare API token enters the history **once** - added in `4c6ee04` (2026-10-06), unchanged in the
+only later commit that touched the file, and it is still the value the cluster uses. That is one
+exposed credential, not a rotating one; the ghcr pull token was never committed (no `ghp_` value
+appears in any revision) - it has only ever lived in the live object and in the gitignored file.
+
+The file is untracked as of 2026-12-14, so a rotated value stays out of history. `git filter-repo`
+would scrub the existing one; rotating the token at Cloudflare makes the question moot, and the
+renewal near 2026-12-29 means that is not hypothetical.
+
+(How *not* to measure this: `git grep '<token-shaped>' $(git rev-list --all)` prints each hit prefixed
+with the commit SHA, so a 30+ character pattern counts the SHAs themselves as values. The count above
+came from `git show <commit>:<file>` per commit instead.)
 
 ## Not this rule
 

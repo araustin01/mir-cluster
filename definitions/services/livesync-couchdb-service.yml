@@ -1,0 +1,18 @@
+# MetalLB pool is 10.0.0.240-10.0.0.250; .240/.241/.242 are taken by
+# plus-service / outline-proxy / pds-service, so this lands on the next free IP.
+# Reachable from the LAN (and from tailnet peers that are given the route) on
+# plain http. TLS for mobile is a separate decision - see the report.
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: alice
+  name: livesync-couchdb-service
+spec:
+  type: LoadBalancer
+  selector:
+    app: livesync-couchdb
+  ports:
+    - name: couchdb
+      protocol: TCP
+      port: 5984
+      targetPort: 5984

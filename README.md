@@ -1,234 +1,173 @@
-# Kubernetes Deployment System
+# mir-cluster
 
-A configuration-driven deployment system for Kubernetes that supports both regular kubectl and microk8s.
+Cluster configuration for one machine: the desktop at `10.0.0.147`, running a single-node microk8s
+(v1.31.14 on Ubuntu 22.04.5). Everything under `definitions/` is applied by hand with
+`microk8s kubectl`. There is no CI and no GitOps controller here - nothing in this repository applies
+itself.
 
-## Quick Start
+The LLM control plane these services feed is specified in the `estuary` repository (`docs/PLAN.md`).
+Its `svc:cluster` tickets land in this tree; decisions about *this* repository and its workloads
+belong in this repository, not there - one decision, one place, by file path
+(`estuary/docs/decisions/ADR-0008-repository-per-service.md`).
 
-### 1. Initial Setup (Ubuntu)
+## Name
+
+The project is **mir-cluster**. Two things deliberately keep the old name, and each has its own reason:
+
+- **The git remote** is still `github.com/araustin01/mir-registry` (measured 2026-12-14: that URL
+  resolves, `mir-cluster` does not). Renaming it is a GitHub account action - Settings → General →
+  Repository name; a `read:packages` token cannot do it over the API. After the rename this working
+  tree needs one command:
+  `git remote set-url origin git@github.com:araustin01/mir-cluster.git`
+- **The container images** live in the ghcr package `ghcr.io/araustin01/mir-registry`. That package is
+  a registry path, not a repository; renaming the repository does not rename it, and the manifests and
+  compose files name it. `ghcr.io/araustin01/mir-cluster` does not exist: `GET
+  `/user/packages?package_type=container` with the pull credential returns exactly four container
+  packages for this account - `toxic-git-agent`, `alexraustin-com`, `mir-registry`, `smplive-bot`
+  (measured 2026-12-14).
+
+## How a change is made
+
 ```bash
-# Make setup script executable and run it
-chmod +x scripts/setup.sh
-./scripts/setup.sh full-setup
+microk8s kubectl apply --dry-run=client -f definitions/<dir>/<file>.yml   # shape only, no API call
+microk8s kubectl diff          -f definitions/<dir>/<file>.yml           # what would change
+microk8s kubectl apply         -f definitions/<dir>/<file>.yml
+microk8s kubectl -n <ns> get <kind> <name> -o yaml                       # verify - always
 ```
 
-This will install:
-- `yq` (YAML processor)
-- `microk8s` (lightweight Kubernetes)
-- Enable essential addons
-- Make scripts executable
+Three rules this cluster taught me the hard way:
 
-### 2. List Available Deployments
+- `apply` rewrites **every** object a file declares, not only what changed. That is why no Secret lives
+  in a tracked manifest: see `docs/SECRETS.md`.
+- A `--dry-run=server` over a directory reports `namespaces "<ns>" not found` for every object in a
+  namespace that does not exist yet, because a dry run does not persist the namespace. Use
+  `--dry-run=client` first; the server dry run is only meaningful after the namespace exists. Measured
+  2026-12-13, and it invalidated a validation step that used to be written in the ES-034 runbook.
+- A `create`-ed `ClusterRole` needs delete + recreate to change its rules; `apply` reports `unchanged`.
+
+## What is running
+
+Measured 2026-12-14 by listing every object kind this repository declares against the live cluster. The
+commands to re-derive every table on this page are at the bottom.
+
+| Namespace | Workload | Image | Reached at |
+| --- | --- | --- | --- |
+| `discord-bots` | `smplive-deployment` | `ghcr.io/araustin01/smplive-bot:latest` (`imagePullPolicy: Always`) | nothing - the `smplive-service` declared here is not applied; the container mounts host `/usr/src/applications/bots/smplive/src` |
+| `web-services` | `pds` | `ghcr.io/bluesky-social/pds:0.4.5027` (public image, version-pinned tag) | LoadBalancer `10.0.0.241` |
+| `web-services` | `outline-server` | `quay.io/outline/shadowbox@sha256:545c...` | LoadBalancer `10.0.0.242` via `outline-proxy` |
+| `alice` | `livesync-couchdb` | `couchdb:3.4.3` | LoadBalancer `10.0.0.243` - its three manifests are **staged in git and not committed** (2026-12-14) |
+| `alice` | - (ollama is not running) | - | `ollama-service` NodePort still exists with nothing behind it; `ollama-pvc`/`ollama-pv` (20 GiB) stay Bound |
+| `minecraft` | - (no Deployment runs) | `ghcr.io/araustin01/mir-registry:mc-smp`, built here | `plus-service` LoadBalancer `10.0.0.240:25567` holds the address with **no pods behind it** |
+| `kube-system`, `metallb-system`, `cert-manager` | microk8s add-ons, MetalLB 0.13.3, cert-manager 1.13.3 | - | dashboard NodePort; pool `default` = `10.0.0.240-10.0.0.250`, 4 of 11 addresses held (`.240-.243`) |
+
+Add-ons enabled: `cert-manager dashboard dns ha-cluster helm3 hostpath-storage metallb metrics-server`.
+**`ingress` is disabled**, which is why no `Ingress` declared in this repository has any effect today.
+
+TLS, measured 2026-12-14: one `Certificate` is live - `kube-system/kubernetes-dashboard-certs`
+(CN `k8s.alexraustin.com`), issued by the ClusterIssuer `letsencrypt-prod` through a Cloudflare DNS-01
+solver, valid **2026-10-30 → 2027-01-28**, so cert-manager attempts renewal near **2026-12-29**. That
+renewal reads `cloudflare-api-token-secret`, so that token is a live dependency, not a dormant one.
+This repository declares the same Certificate in `definitions/cert-manager/dashboard-certificate.yml`.
+
+## Declared here, not applied
+
+Measured 2026-12-14. Do not read this list as intent - some of it is retired, some is standby, and the
+cluster is the authority on what runs.
+
+| File | Object that is not in the cluster |
+| --- | --- |
+| `definitions/deployments/alexraustin-deployment.yml` | Deployment `web-services/nginx-deployment` |
+| `definitions/services/alexraustin-nginx-service.yml` | Service `web-services/nginx-service` |
+| `definitions/deployments/ollama-deployment.yml` | Deployments `alice/ollama-deployment`, `alice/ollama-client` |
+| `definitions/deployments/minecraft/{smp,our,plus}-deployment.yml` | the three Minecraft Deployments |
+| `definitions/services/minecraft/{smp,our}-service.yml` | two Minecraft Services (`plus-service` *is* applied) |
+| `definitions/services/smplive-service.yml` | Service `discord-bots/smplive-service` |
+| `definitions/cert-manager/dashboard-ingress.yml` | Ingress `default/dashboard-ingress` (the add-on is disabled anyway) |
+| `definitions/namespaces/network-namespace.yml` | Namespace `network` |
+
+## Drift between this repository and the cluster
+
+Measured 2026-12-14. Each line is an observation, not a recommendation; several are the residue of work
+that stopped, and only you know which.
+
+- `ollama-pv`: the live object's hostPath is `/data/ollama`; `definitions/volumes/ollama-persistent-volume.yml`
+  says `/var/lib/ollama/`. Applying that file would change what the volume means.
+- `web-services/nginx-pvc` is `Lost`, while `nginx-pv` (Retain, hostPath `/var/www/alexraustin`) still
+  names it as its claim. The host directory exists; nothing in the cluster serves it.
+- `definitions/cert-manager/cluster-issuer.yml` has ACME email `araustincs@gmail.com`; the live
+  `letsencrypt-prod` has `geeveloper@gmail.com` and is `Ready=True` with the dashboard Certificate
+  hanging off it. Applying this file would change a working issuer's registration identity.
+- The Minecraft manifests describe three servers with data under `/shared/minecraft/*`; no Deployment is
+  running and only `plus-service` survives.
+- `definitions/deployments/smplive-deployment.yml` mounts a host path instead of building an image, so
+  the bot's source is not in this repository.
+
+## Layout
+
+```
+definitions/
+  namespaces/     Namespace objects - apply these before anything that uses them
+  claims/         PersistentVolumeClaims
+  volumes/        PersistentVolumes (static, hostPath, retain)
+  deployments/    Deployments (minecraft/, ollama/, and one file per other workload)
+  services/       Services (minecraft/, ollama/, one file per other service)
+  pools/          MetalLB IPAddressPool and L2Advertisement
+  cert-manager/   ClusterIssuer, Certificate, Ingress
+  configs/        ConfigMaps and env files - **gitignored**
+  secrets/        Secret manifests - **gitignored**, see docs/SECRETS.md
+containers/       docker builds run on this host, not cluster objects - see below
+docs/
+  SECRETS.md      where credentials live, and the rule that keeps them out of history
+```
+
+`git ls-files` is the authority on what is tracked. `definitions/configs/` and `definitions/secrets/`
+are gitignored by design, so a `git grep` there returns nothing - that is the rule working, not a file
+being missing.
+
+## Credentials
+
+`docs/SECRETS.md` is the authority. In short: credentials are created on the cluster and their
+manifests live in the gitignored `definitions/secrets/`; no tracked manifest declares `kind: Secret`
+(check it yourself: `git ls-files '*.yml' '*.yaml' | xargs grep -l "kind: *Secret"` prints nothing).
+
+The ghcr pull credential is `definitions/secrets/ghcr-secret.yml`, applied into `discord-bots`,
+`minecraft` and `web-services`. A token scoped `read:packages` is enough - verified 2026-12-14 by
+reading the granted scopes, then by a throwaway `imagePullPolicy: Always` pod that used that
+namespace's Secret and reached `Succeeded` for each private image. Today only `discord-bots` pods name
+the Secret in `imagePullSecrets`; no service account does; the other two copies are there for when
+those workloads start.
+
+The host's **push** credential is separate: your own `docker login`. It is not in this repository and
+my user cannot read `~/.docker/config.json` or reach `/var/run/docker.sock`.
+
+## Images built on this host
+
+`containers/` holds docker builds driven by docker-compose **on this machine**. They are not cluster
+objects, even where a Deployment happens to name the same image.
+
+| Directory | Builds | At the registry, measured 2026-12-14 |
+| --- | --- | --- |
+| `containers/minecraft/smp` | `ghcr.io/araustin01/mir-registry:mc-smp` - `openjdk:22-jdk-slim-bookworm` plus tmux/reptyr, runs a Minecraft server from `/shared/minecraft/smp` | the package's **only** tag is `mc-smp`; this is also the image the three Minecraft Deployments name |
+| `containers/workspace/snapshot` | `ghcr.io/araustin01/mir-registry:dev-snapshot` - `ubuntu:latest` plus the packages listed in `programs.env`; its build context copies a home tree into `temp/`, which is gitignored | **no such tag exists in the package** - it has never been pushed, or was removed |
+
+## Re-derive everything above
+
 ```bash
-./scripts/deploy.sh list
+microk8s kubectl get nodes -o wide
+microk8s kubectl get deploy,sts,ds,pods -A
+microk8s kubectl get svc -A
+microk8s kubectl get pv,pvc -A
+microk8s kubectl get certificate,clusterissuer,issuer -A -o wide
+microk8s status
 ```
 
-### 3. Deploy Ollama
-```bash
-./scripts/deploy.sh ollama deploy
-```
+Anything without an external address: `microk8s kubectl -n <ns> port-forward pod/<name> <local>:<remote>`
 
-### 4. Check Status
-```bash
-./scripts/k8s-util.sh status
-./scripts/deploy.sh ollama status
-```
+## A note on the previous README
 
-## Scripts Overview
-
-### `deploy.sh` - Main Deployment Script
-Configuration-driven deployment system that reads from `configs/deployments.yml`.
-
-**Usage:**
-```bash
-./scripts/deploy.sh <deployment-name> [action]
-```
-
-**Actions:**
-- `deploy` (default) - Deploy the application
-- `delete` - Remove the deployment
-- `status` - Show deployment status
-- `logs` - Show logs from deployments
-- `list` - List available deployments
-
-**Examples:**
-```bash
-./scripts/deploy.sh ollama deploy      # Deploy Ollama
-./scripts/deploy.sh ollama status     # Check Ollama status
-./scripts/deploy.sh ollama logs       # View Ollama logs
-./scripts/deploy.sh ollama delete     # Remove Ollama
-./scripts/deploy.sh list              # List all deployments
-```
-
-### `k8s-util.sh` - Cluster Management Utility
-Provides cluster management and troubleshooting commands.
-
-**Usage:**
-```bash
-./scripts/k8s-util.sh <command>
-```
-
-**Commands:**
-- `status` - Show cluster overview
-- `services` - Show all services and external access points
-- `nodes` - Show node IPs for external access
-- `resources` - Show resource usage (requires metrics-server)
-- `storage` - Show storage information
-- `addons` - Show microk8s addon status
-- `troubleshoot` - Show troubleshooting information
-- `port-forward` - Port forward a service to localhost
-
-**Examples:**
-```bash
-./scripts/k8s-util.sh status                                    # Cluster overview
-./scripts/k8s-util.sh services                                  # All services
-./scripts/k8s-util.sh port-forward ollama-service alice 11434   # Port forward Ollama
-```
-
-### `setup.sh` - Initial System Setup
-Installs and configures the Kubernetes environment.
-
-**Usage:**
-```bash
-./scripts/setup.sh [command]
-```
-
-**Commands:**
-- `full-setup` (default) - Complete installation and setup
-- `install-deps` - Install only dependencies
-- `setup-k8s` - Configure microk8s only
-- `verify` - Verify installation
-
-## Configuration System
-
-### Deployment Configuration (`configs/deployments.yml`)
-Each deployment is defined with:
-
-```yaml
-deployments:
-  deployment-name:
-    description: "Human readable description"
-    namespace: target-namespace
-    dependencies:           # Applied first, in order
-      - namespaces/namespace.yml
-      - configs/config.yml
-      - secrets/secret.yml
-    resources:             # Applied after dependencies
-      - deployments/app.yml
-      - services/service.yml
-    health_checks:         # Wait for these to be ready
-      - deployment: app-deployment
-        namespace: target-namespace
-    test_commands:         # Run after successful deployment
-      - "kubectl get pods -n target-namespace"
-```
-
-### Adding New Deployments
-
-1. Create your Kubernetes manifest files in the appropriate `definitions/` subdirectories
-2. Add an entry to `configs/deployments.yml` following the pattern above
-3. Deploy with `./scripts/deploy.sh your-deployment-name deploy`
-
-## Accessing Deployed Services
-
-### Find External Access Points
-```bash
-./scripts/k8s-util.sh services    # Shows all services including NodePorts
-./scripts/k8s-util.sh nodes       # Shows node IPs
-```
-
-### Port Forwarding (Alternative Access)
-```bash
-./scripts/k8s-util.sh port-forward service-name namespace local-port remote-port
-```
-
-### Example: Accessing Ollama
-After deploying Ollama, you can access it via:
-
-1. **NodePort** (if your node is accessible):
-   ```bash
-   # Get node IP
-   ./scripts/k8s-util.sh nodes
-   # Access Ollama API
-   curl http://NODE_IP:30434/api/version
-   ```
-
-2. **Port Forwarding**:
-   ```bash
-   ./scripts/k8s-util.sh port-forward ollama-service alice 11434 11434
-   # Then access via localhost
-   curl http://localhost:11434/api/version
-   ```
-
-3. **CLI Client** (inside cluster):
-   ```bash
-   microk8s kubectl exec -it deployment/ollama-client -n alice -- ollama list
-   microk8s kubectl exec -it deployment/ollama-client -n alice -- ollama pull llama2
-   microk8s kubectl exec -it deployment/ollama-client -n alice -- ollama run llama2
-   ```
-
-## Troubleshooting
-
-### Check Overall Status
-```bash
-./scripts/k8s-util.sh status
-./scripts/k8s-util.sh troubleshoot
-```
-
-### Check Specific Deployment
-```bash
-./scripts/deploy.sh DEPLOYMENT_NAME status
-./scripts/deploy.sh DEPLOYMENT_NAME logs
-```
-
-### Common Issues
-
-1. **Pods stuck in Pending**: Usually resource constraints or storage issues
-   ```bash
-   ./scripts/k8s-util.sh storage  # Check storage
-   microk8s kubectl describe pod POD_NAME -n NAMESPACE
-   ```
-
-2. **Services not accessible**: Check if NodePort/LoadBalancer is configured
-   ```bash
-   ./scripts/k8s-util.sh services
-   ```
-
-3. **MicroK8s not working**: Check status and restart if needed
-   ```bash
-   microk8s status
-   microk8s stop
-   microk8s start
-   ```
-
-## Secrets
-
-Credential manifests live in `definitions/secrets/`, which is gitignored: the shape and the inventory
-are documented, the values are not in git. `docs/SECRETS.md` holds the rule, what is on the cluster,
-how to rotate one, and the one tracked exception that is waiting on a root-owned directory.
-
-## Directory Structure
-
-```
-kubernetes/
-├── configs/
-│   └── deployments.yml          # Deployment configurations
-├── definitions/                 # Kubernetes manifests
-│   ├── namespaces/
-│   ├── deployments/
-│   ├── services/
-│   ├── configs/
-│   ├── secrets/
-│   ├── claims/
-│   └── volumes/
-└── scripts/
-    ├── setup.sh                 # Initial system setup
-    ├── deploy.sh                # Main deployment script
-    └── k8s-util.sh              # Cluster management utility
-```
-
-## Supported Platforms
-
-- **Primary**: Ubuntu with microk8s
-- **Secondary**: Any Linux with standard kubectl
-
-The scripts automatically detect whether to use `microk8s kubectl` or `kubectl` directly.
+Until commit `4c6ee04` (2026-10-06, "outline vpn deployment; cleanup") this repository drove everything
+through `scripts/deploy.sh`, `scripts/k8s-util.sh`, `scripts/setup.sh` and a `configs/deployments.yml`
+catalogue. Those files were deleted then, and the README went on describing them - "Supported Platforms",
+"Scripts", `./scripts/setup.sh` as the setup step, `./scripts/k8s-util.sh services` as the way to find
+a NodePort - for more than two months. If a command in this repository names a `scripts/...` path or
+`configs/deployments.yml`, it is describing something that no longer exists.
