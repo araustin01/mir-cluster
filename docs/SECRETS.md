@@ -14,13 +14,15 @@ of version control, so the value is not published.
 | file, untracked | object | namespace | consumed by | credential | measured 2026-12-14 |
 |---|---|---|---|---|---|
 | `definitions/secrets/ghcr-secret.yml` | `Secret/ghcr-secret` (dockerconfigjson) | `discord-bots`, `minecraft`, `web-services` | `imagePullSecrets` in `definitions/deployments/smplive-deployment.yml`, `alexraustin-deployment.yml`, `minecraft/smp-deployment.yml`, `minecraft/our-deployment.yml`, `minecraft/plus-deployment.yml` | GitHub classic PAT, account `araustin01` | objects created 2024-12-06 (twice) and 2025-02-12; `web-services` holds the Secret but its live pods declare no `imagePullSecrets` |
-| `definitions/cert-manager/cloudflare-api-token-secret.yml` | `Secret/cloudflare-api-token-secret` | `cert-manager` | `solvers[0].dns01.cloudflare.apiTokenSecretRef` in `definitions/cert-manager/cluster-issuer.yml` | Cloudflare API token | object created 2025-12-22; **still tracked in git, and still the only tracked file that declares a Secret** |
+| `definitions/secrets/cloudflare-api-token-secret.yml` | `Secret/cloudflare-api-token-secret` (key `api-token`) | `cert-manager` | `solvers[0].dns01.cloudflare.apiTokenSecretRef` in `definitions/cert-manager/cluster-issuer.yml` | Cloudflare API token | object created 2025-12-22; untracked since 2026-12-14 (`a65f304`). File value == live value (len 40, `sha256[:12]` `927e86f91d`); Cloudflare `GET /user/tokens/verify` -> `success: true`, token id `6f8bd70f9c087312cbc0e659223bbea9`, `status: active` |
 
-That last row is the exception to the rule, and it is a known one: `definitions/cert-manager/` is
-root-owned (`drwxr-xr-x root root`), so the move to `definitions/secrets/` is an unlink that a normal
-user cannot do. To clear it:
-`sudo chown -R araustin:araustin /shared/kubernetes/definitions/cert-manager`, then move the file and
-commit the deletion. Until then, `git grep -l api-token` finds a live token in history.
+There **was** one exception to the rule, in `definitions/cert-manager/`; it is closed. That directory is
+root-owned (`drwxr-xr-x root root`), so moving the file out of it was an unlink a normal user could not
+do until `sudo chown -R araustin:araustin /shared/kubernetes/definitions/cert-manager` was run once.
+The file now sits in `definitions/secrets/`, `a65f304` removed it from tracking, and no tracked manifest
+declares a Secret - `git ls-files '*.yml' '*.yaml' | xargs grep -l "kind: *Secret"` prints nothing
+(measured 2026-12-14; grep exit 123 = no match). The value is still in git **history**, which is a
+different problem, handled below.
 
 The ghcr file deliberately carries no `namespace:` key: one file, applied into each namespace with
 `microk8s kubectl apply -n <ns> -f`.
@@ -64,17 +66,27 @@ The ghcr file deliberately carries no `namespace:` key: one file, applied into e
 
 ## What history already exposes
 
-This repository is **public** (measured 2026-12-14: `github.com/araustin01/mir-registry` and its
-`info/refs?service=git-upload-pack` both answer anonymously). Walking every revision that touched
-`definitions/cert-manager/cloudflare-api-token-secret.yml` and decoding the value in each: the
-Cloudflare API token enters the history **once** - added in `4c6ee04` (2026-10-06), unchanged in the
-only later commit that touched the file, and it is still the value the cluster uses. That is one
-exposed credential, not a rotating one; the ghcr pull token was never committed (no `ghp_` value
-appears in any revision) - it has only ever lived in the live object and in the gitignored file.
+This repository is **public** - now at `github.com/araustin01/mir-cluster` (renamed from `mir-registry`
+on 2026-12-14; the old URL 301s) - and it answers anonymously over both the web URL and
+`info/refs?service=git-upload-pack`. Walking every revision that touched
+`definitions/cert-manager/cloudflare-api-token-secret.yml` and decoding the value in each: the file was
+**added** in `e11dc8f` (2026-03-11) already carrying this same value, unchanged at `4c6ee04`
+(2026-10-06), removed from tracking by `a65f304` (2026-12-14). One value, public since 2026-03-11. (An
+earlier note of mine dated the introducing commit to `4c6ee04`; that was the *later* touch, not the
+first - seven months of difference.) The ghcr pull token was never committed: no `ghp_` value appears
+in any revision; it has only ever lived in the live object and the gitignored file.
 
 The file is untracked as of 2026-12-14, so a rotated value stays out of history. `git filter-repo`
-would scrub the existing one; rotating the token at Cloudflare makes the question moot, and the
-renewal near 2026-12-29 means that is not hypothetical.
+would scrub the existing one; rotating the token at Cloudflare makes the question moot, and the renewal
+near 2026-12-29 means that is not hypothetical.
+To rotate it, the steps are §"To rotate a credential" above; the order matters because this credential
+feeds a live renewal. **Identifying it at the provider:** it is an API Token, not a Global API Key -
+established by asking it, because its own permissions do not let it read token records
+(`/user/tokens/detail` -> 400). `GET /user/tokens/verify` returns `success: true` with
+`id: 6f8bd70f9c087312cbc0e659223bbea9`, `status: active`; that id is what appears in the dashboard's
+per-token URL, so `dash.cloudflare.com/profile/api-tokens` can be matched by id rather than by name.
+Secondary identifiers: length 40 and fingerprint `sha256[:12] = 927e86f91d`. Nothing in this repository
+records the value itself.
 
 (How *not* to measure this: `git grep '<token-shaped>' $(git rev-list --all)` prints each hit prefixed
 with the commit SHA, so a 30+ character pattern counts the SHAs themselves as values. The count above

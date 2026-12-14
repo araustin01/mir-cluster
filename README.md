@@ -12,19 +12,43 @@ belong in this repository, not there - one decision, one place, by file path
 
 ## Name
 
-The project is **mir-cluster**. Two things deliberately keep the old name, and each has its own reason:
+The repository is **`github.com/araustin01/mir-cluster`**. The operator renamed it from `mir-registry` on
+2026-12-14; measured the same day, `https://github.com/araustin01/mir-registry` answers
+`301 -> /araustin01/mir-cluster`, `https://github.com/araustin01/mir-cluster` answers `200`, and the API
+reports `full_name: araustin01/mir-cluster`, `private: false`, `default_branch: master`. This working
+tree's remote was updated to match:
 
-- **The git remote** is still `github.com/araustin01/mir-registry` (measured 2026-12-14: that URL
-  resolves, `mir-cluster` does not). Renaming it is a GitHub account action - Settings → General →
-  Repository name; a `read:packages` token cannot do it over the API. After the rename this working
-  tree needs one command:
-  `git remote set-url origin git@github.com:araustin01/mir-cluster.git`
-- **The container images** live in the ghcr package `ghcr.io/araustin01/mir-registry`. That package is
-  a registry path, not a repository; renaming the repository does not rename it, and the manifests and
-  compose files name it. `ghcr.io/araustin01/mir-cluster` does not exist: `GET
-  `/user/packages?package_type=container` with the pull credential returns exactly four container
-  packages for this account - `toxic-git-agent`, `alexraustin-com`, `mir-registry`, `smplive-bot`
-  (measured 2026-12-14).
+```bash
+git remote set-url origin git@github.com:araustin01/mir-cluster.git   # then: git ls-remote --heads origin
+```
+
+**The container images keep the old name, and that is not drift.** They live in the ghcr *package*
+`ghcr.io/araustin01/mir-registry`, which is a registry path rather than a repository: renaming a
+repository does not rename a package, and the manifests and compose files name it. No package called
+`mir-cluster` exists - with the pull credential, `GET /user/packages?package_type=container` returns
+exactly four container packages for the account (`toxic-git-agent`, `alexraustin-com`, `mir-registry`,
+`smplive-bot`), measured before and after the rename on 2026-12-14.
+
+So: `mir-registry` inside an `image:` line is the package; `mir-cluster` in a URL is this repository.
+
+## Reaching GitHub from this machine
+
+A plain `git push`/`git fetch` over ssh cannot work for a normal user on this host, and the cause is the
+host, not GitHub: `~/.ssh/known_hosts` is root-owned mode 700, so ssh stops with
+`hostkeys_find_by_key_hostfile: ... Permission denied` then `Host key verification failed`, and the
+root-owned `~/.ssh/config` pins `IdentityFile ~/.ssh/id_rsa`, which is also root-owned mode 700. The form
+that reaches the remote is explicit about both:
+
+```bash
+GIT_SSH_COMMAND="ssh -i ~/.ssh/estuary_deploy_ed25519 -o IdentitiesOnly=yes \
+  -o UserKnownHostsFile=$HOME/.ssh/known_hosts.github" git push origin HEAD
+```
+
+That key's **write** permission is a property of how the deploy key was created on GitHub - a deploy key
+is read-only unless "Allow write access" was ticked - so it is checked by trying, and the outcome of each
+attempt is recorded in the operations note for that day rather than assumed here. Anonymous read works
+without any of this: `git ls-remote --heads https://github.com/araustin01/mir-cluster.git master`.
+
 
 ## How a change is made
 
