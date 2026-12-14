@@ -1,0 +1,107 @@
+# ES-034 (M0) — the gateway's own Postgres. D7: never the engine host's database (D7).
+#
+# Facts this file is written against (measured on the box, 2026-12-09 — see ARCHITECTURE §8):
+#   · no Postgres exists in any namespace; the host's PostgreSQL 13 is past upstream end of life
+#     (EOL 2025-11-13), so it is not the target;
+#   · the only StorageClass is `microk8s-hostpath`: reclaimPolicy Delete, no volume expansion,
+#     volumeBindingMode WaitForFirstConsumer. D33 keeps this class as it stands;
+#   · upstream support windows: PG16 to 2028-11-09, PG17 to 2029-11-08, PG18 to 2030-11-14.
+#
+# Version: **17**, an operational choice rather than a design requirement (the plan fixes none). It
+# outlasts Phase 1 without taking the newest major. Change it by editing one line, not by a migration
+# discussion.
+#
+# Shape: an explicit PVC + a Deployment with `strategy: Recreate`, because every existing workload on
+# this cluster is a plain Deployment and Recreate guarantees a single writer across a rollout. A
+# StatefulSet would be the textbook form and costs nothing extra here; the Deployment form was chosen
+# so the PVC's name, size, and deletion are all visible acts in this repo (D33: the existing pattern).
+#
+# Size: 20Gi, chosen, not defaulted. The class has no quota and no reservation — a hostpath volume
+# costs only what it writes, and the host has 966 GB free (measured 2026-12-08) — while the class
+# cannot expand an existing volume, so a tight guess here is a rebuild later. Phase 1's ledger is
+# rows of a few hundred bytes each; 20 Gi is generous by orders of magnitude, which is the point.
+# There is deliberately no Secret manifest in this file. Two reasons, both stated elsewhere and
+# repeated here because the order matters: this repository tracks no Secret manifests (docs/SECRETS.md -
+# `git ls-files '*.yml' | xargs grep -l "kind: *Secret"` prints nothing), and the password is generated
+# at apply time rather than reviewed. The Deployment below reads it by name, so the Secret must exist
+# before this file is applied; README.md §"Before applying" gives the one command that creates it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: estuary
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: microk8s-hostpath
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: estuary
+  labels:
+    app: postgres
+    estuary.io/role: database
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # never two writers on the same volume
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres, estuary.io/role: database}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          args: ["-c", "log_min_duration_statement=200ms"]
+          ports:
+            - containerPort: 5432
+              name: postgres
+          env:
+            - name: POSTGRES_DB
+              value: estuary
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: postgres-app, key: POSTGRES_PASSWORD}}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            # D33: durability is the dump path, not the volume's reclaim policy. The dump directory
+            # is on the share so the file survives the namespace and the cluster; DirectoryOrCreate
+            # means this file does not require a host change. If that path is wrong, change it here.
+            - name: dumps
+              mountPath: /backup
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", "postgres"]}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests: {cpu: "100m", memory: "192Mi"}
+            limits: {memory: "512Mi"}     # ES-008 re-sizes these at real load
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: postgres-data}
+        - name: dumps
+          hostPath:
+            path: /shared/sandbox/estuary-backups
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: estuary
+  labels: {app: postgres}
+spec:
+  selector: {app: postgres}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+  type: ClusterIP           # nothing outside this namespace needs the database (ARCHITECTURE §5)

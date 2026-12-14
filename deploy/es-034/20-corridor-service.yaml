@@ -1,0 +1,49 @@
+# ES-034 (M0) — the address and the Service the corridor is reached through.
+#
+# D33: one MetalLB `LoadBalancer`, no ingress controller, no Traefik. Every existing workload on this
+# cluster is reached the same way (`IPAddressPool/default` = 10.0.0.240-10.0.0.250, L2 mode,
+# autoAssign: true; .240-.243 held by four services — measured 2026-12-09). The address is left to
+# the allocator; whatever it picks goes on the ticket, it is not pinned here.
+#
+# In M0 this Service has **no corridor behind it**. Its selector matches the probe Deployment on
+# purpose: the probe is what proves the path works. When the probe is deleted, the Service keeps no
+# endpoints and stays as the scaffold M1 mounts the real corridor onto — which is the difference
+# between "reachable" and "usable" that this milestone is explicit about.
+#
+# The tailnet-only restriction is M4 work and is applied by routing and firewall, not by an Ingress
+# resource (D33).
+apiVersion: v1
+kind: Service
+metadata:
+  name: corridor
+  namespace: estuary
+  labels:
+    app: corridor
+    estuary.io/role: edge
+spec:
+  selector:
+    estuary.io/component: corridor    # the probe answers to this label in M0; the corridor later
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8080
+  type: LoadBalancer
+---
+# The same Service as a ClusterIP name inside the namespace, so callers do not hard-code the
+# allocated address. Nothing in the cluster should use the LoadBalancer address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: corridor-internal
+  namespace: estuary
+  labels:
+    app: corridor
+    estuary.io/role: edge
+spec:
+  selector:
+    estuary.io/component: corridor
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8080
+  type: ClusterIP
