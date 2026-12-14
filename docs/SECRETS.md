@@ -77,20 +77,57 @@ first - seven months of difference.) The ghcr pull token was never committed: no
 in any revision; it has only ever lived in the live object and the gitignored file.
 
 The file is untracked as of 2026-12-14, so a rotated value stays out of history. `git filter-repo`
-would scrub the existing one; rotating the token at Cloudflare makes the question moot, and the renewal
-near 2026-12-29 means that is not hypothetical.
+would still scrub the exposed one, but the question is moot now: **the token was rotated at the provider
+on 2026-12-14**, before the renewal that would have exercised it - see §"The Cloudflare rotation, as
+performed" below.
 To rotate it, the steps are §"To rotate a credential" above; the order matters because this credential
 feeds a live renewal. **Identifying it at the provider:** it is an API Token, not a Global API Key -
 established by asking it, because its own permissions do not let it read token records
-(`/user/tokens/detail` -> 400). `GET /user/tokens/verify` returns `success: true` with
-`id: 6f8bd70f9c087312cbc0e659223bbea9`, `status: active`; that id is what appears in the dashboard's
-per-token URL, so `dash.cloudflare.com/profile/api-tokens` can be matched by id rather than by name.
-Secondary identifiers: length 40 and fingerprint `sha256[:12] = 927e86f91d`. Nothing in this repository
-records the value itself.
+(`/user/tokens/detail` -> 400). `GET /user/tokens/verify` returns `success: true`, `status: active`, and an `id`
+field - for that token `6f8bd70f9c087312cbc0e659223bbea9`. **Do not identify a token by that id.** The
+API reference calls the field a "Token identifier tag", but measured the same day: the replacement token
+(length 53, fingerprint `4505a6a2a5`) returns the *same* `id`, so the value cannot distinguish one token
+from another and cannot be matched to a row in the dashboard. Identifying a token from a machine means
+**length + `sha256[:12]` of the value**, cross-read against the dashboard's own "last used" timestamp;
+nothing in this repository records the value itself.
 
 (How *not* to measure this: `git grep '<token-shaped>' $(git rev-list --all)` prints each hit prefixed
 with the commit SHA, so a 30+ character pattern counts the SHAs themselves as values. The count above
 came from `git show <commit>:<file>` per commit instead.)
+
+## The Cloudflare rotation, as performed (2026-12-14)
+
+Identifiers only, no values: the retired token was length **40**, `sha256[:12] = 927e86f91d`; the
+replacement is length **53**, `sha256[:12] = 4505a6a2a5`. Each lived only in the live object and the
+gitignored `definitions/secrets/cloudflare-api-token-secret.yml` (`stringData.api-token`); neither appears
+in any tracked file (`git grep -lE 'cfut_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}' $(git rev-list --all)`
+prints nothing - the pattern also matches the SHAs, which is why the count in §above came from trees).
+
+The order, and the check at each step:
+
+| Step | Check | Measured |
+| --- | --- | --- |
+| provider: create the replacement | `GET /user/tokens/verify` | `success: true`, `status: active` |
+| provider: revoke the old one | same call against the value still in the live Secret | `HTTP 401` - already revoked when I read it |
+| rewrite the gitignored manifest, `kubectl apply -f` | `get secret -o json`, decode, fingerprint | fingerprint `927e86f91d → 4505a6a2a5`, length 40 → 53 |
+| can it still do DNS-01? | `GET /zones`, then `POST` and `DELETE` of a TXT at `_acme-challenge.k8s` | visible zone: `alexraustin.com` (`048e9cce72e9…`) - the zone `definitions/cert-manager/dashboard-certificate.yml` needs (`dnsNames: [k8s.alexraustin.com]`); write and delete both `success: true`, record deleted again afterwards |
+| did anything break? | `get clusterissuer`, `get certificate` | `letsencrypt-prod  Ready=True`; `kubernetes-dashboard-certs  Ready=True`, `notAfter 2027-01-28` |
+
+Two things the check surfaced, neither a break today:
+
+- The replacement is **narrower** than the one it replaced. It sees one zone (`GET /zones` → 1), no
+  account (`GET /accounts` → `count: 0`), and `/user` answers `403 code 9109`. The old token's policy
+  covered `zone.*`. This Certificate only needs `alexraustin.com`, so DNS-01 works - but a certificate for
+  any other zone would fail at the challenge, and that failure would look like a cert-manager problem
+  rather than a permission one.
+- The zone holds **five** stale TXT records at `_acme-challenge.k8s.alexraustin.com`
+  (`GET /zones/<id>/dns_records?name=…&type=TXT` → 5). They do not block validation - Let's Encrypt
+  accepts the expected value among several - but they are leftovers from earlier challenges and are worth
+  deleting.
+
+Renewal timing, re-read rather than inherited from the note above: the Certificate's `notAfter` is
+2027-01-28 and cert-manager asks to renew a third of the lifetime ahead of that, so the next DNS-01
+challenge lands near **2026-12-29**. The credential is in place before it.
 
 ## Not this rule
 
