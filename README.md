@@ -6,8 +6,10 @@ website, a Bluesky PDS, an Outline/WireGuard endpoint, a Discord bot, and a Couc
 with MetalLB handing out addresses from a fixed pool and cert-manager issuing TLS through a Cloudflare
 DNS-01 solver.
 
-Everything under `definitions/` is applied by hand with `microk8s kubectl`. There is no CI and no
-GitOps controller here: nothing in this repository applies itself. The live cluster is the authority on
+Everything under `definitions/` is applied by hand with `microk8s kubectl`. There is no GitOps controller
+here and no pipeline that touches the cluster: nothing in this repository applies itself. The one piece of
+automation is `.github/workflows/containers.yml`, which builds what changed under `containers/` and pushes it
+to ghcr; it is a build, not a deploy. The live cluster is the authority on
 what runs; this tree is the intent, and where the two disagree the difference is written down in
 `notes/cluster-state.md` rather than fixed silently.
 
@@ -22,8 +24,8 @@ definitions/
   namespaces/     Namespace objects - apply these before anything that uses them
   claims/         PersistentVolumeClaims
   volumes/        PersistentVolumes (static, hostPath, retain)
-  deployments/    Deployments (minecraft/, ollama/, and one file per other workload)
-  services/       Services (minecraft/, ollama/, one file per other service)
+  deployments/    Deployments (minecraft/, and one file per other workload)
+  services/       Services (minecraft/, one file per other service)
   pools/          MetalLB IPAddressPool and L2Advertisement
   cert-manager/   ClusterIssuer, Certificate, Ingress
   configs/        ConfigMaps and env files - **gitignored**
@@ -59,10 +61,11 @@ where it is used, and how it was rotated.
 
 ## Images
 
-Two images are built on this host, in `containers/`, and pushed to the ghcr package
-`ghcr.io/araustin01/mir-registry`. That package name predates this repository's name and is a registry
-path, not a repository - `image:` lines name the package, and renaming it would break pulls before it
-renamed anything. Everything else these manifests pull is public, version-pinned upstream software.
+One image is built here, from `containers/minecraft/smp/`, and published to ghcr under a name derived from
+the path: `ghcr.io/araustin01/mir-cluster-minecraft-smp`. `scripts/containers.py` is the only place that name
+is derived - it prints it, the workflow builds it, and `... lint` fails if a manifest and the rule disagree.
+Everything else these manifests pull is public, version-pinned software, or an image built in another
+repository. See `notes/images.md`.
 
 ## Further reading
 

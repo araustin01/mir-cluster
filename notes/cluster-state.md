@@ -12,9 +12,9 @@ commands to re-derive every table on this page are at the bottom.
 | `discord-bots` | `smplive-deployment` | `ghcr.io/araustin01/smplive-bot:latest` (`imagePullPolicy: Always`) | nothing - the `smplive-service` declared here is not applied; the container mounts host `/usr/src/applications/bots/smplive/src` |
 | `web-services` | `pds` | `ghcr.io/bluesky-social/pds:0.4.5027` (public image, version-pinned tag) | LoadBalancer `10.0.0.241` |
 | `web-services` | `outline-server` | `quay.io/outline/shadowbox@sha256:545c...` | LoadBalancer `10.0.0.242` via `outline-proxy` |
-| `alice` | `livesync-couchdb` | `couchdb:3.4.3` | LoadBalancer `10.0.0.243` - its three manifests are **staged in git and not committed** (2026-12-14) |
-| `alice` | - (ollama is not running) | - | `ollama-service` NodePort still exists with nothing behind it; `ollama-pvc`/`ollama-pv` (20 GiB) stay Bound |
-| `minecraft` | - (no Deployment runs) | `ghcr.io/araustin01/mir-registry:mc-smp`, built here | `plus-service` LoadBalancer `10.0.0.240:25567` holds the address with **no pods behind it** |
+| `alice` | `livesync-couchdb` | `couchdb:3.4.3` | LoadBalancer `10.0.0.243:5984`, one replica. Its three manifests are tracked and committed (`04f4b22`) - an earlier revision of this note called them staged-but-uncommitted, which was true at the moment of that measurement and is not now. |
+| `alice` | - (ollama is not running) | - | `ollama-service` NodePort `11434:30434` still exists with **no endpoints** (`selectors app=ollama`, no workload matches it); `ollama-pvc`/`ollama-pv` (20 GiB claim, hostPath `/data/ollama`, which holds **18 GB** of model files as measured 2026-12-14) stay Bound. The manifests were removed from this repository on 2026-12-14; the live objects were left for the operator to delete. Four ConfigMaps (`ollama-config`, `-performance-config`, `-startup-script`, `-client-scripts`) are also still live in `alice`; their source files are in the gitignored `definitions/configs/ollama/`, which stays on disk. |
+| `minecraft` | - (no Deployment runs) | `ghcr.io/araustin01/mir-cluster-minecraft-smp`, built here by `.github/workflows/containers.yml` (the `mir-registry:mc-smp` package it used to name is kept in the registry until the first new build) | `plus-service` LoadBalancer `10.0.0.240:25567` holds the address with **no pods behind it** |
 | `kube-system`, `metallb-system`, `cert-manager` | microk8s add-ons, MetalLB 0.13.3, cert-manager 1.13.3 | - | dashboard NodePort; pool `default` = `10.0.0.240-10.0.0.250`, 4 of 11 addresses held (`.240-.243`) |
 
 Add-ons enabled: `cert-manager dashboard dns ha-cluster helm3 hostpath-storage metallb metrics-server`.
@@ -35,8 +35,7 @@ cluster is the authority on what runs.
 | --- | --- |
 | `definitions/deployments/alexraustin-deployment.yml` | Deployment `web-services/nginx-deployment` |
 | `definitions/services/alexraustin-nginx-service.yml` | Service `web-services/nginx-service` |
-| `definitions/deployments/ollama/ollama-deployment.yml`, `definitions/deployments/ollama/ollama-client-deployment.yml` | Deployments `alice/ollama-deployment`, `alice/ollama-client` |
-| `definitions/deployments/minecraft/{smp,our,plus}-deployment.yml` | the three Minecraft Deployments |
+| `definitions/deployments/minecraft/our-deployment.yml` etc. | the Minecraft Deployments are **maintained on purpose** (operator, 2026-12-14: keep them even though they are not applied) — standby, not stale |
 | `definitions/services/minecraft/{smp,our}-service.yml` | two Minecraft Services (`plus-service` *is* applied) |
 | `definitions/services/smplive-service.yml` | Service `discord-bots/smplive-service` |
 | `definitions/cert-manager/dashboard-ingress.yml` | Ingress `default/dashboard-ingress` (the add-on is disabled anyway) |
@@ -47,10 +46,17 @@ cluster is the authority on what runs.
 Measured 2026-12-14. Each line is an observation, not a recommendation; several are the residue of work
 that stopped, and only you know which.
 
-- `ollama-pv`: the live object's hostPath is `/data/ollama`; `definitions/volumes/ollama-persistent-volume.yml`
-  says `/var/lib/ollama/`. Applying that file would change what the volume means.
-- `web-services/nginx-pvc` is `Lost`, while `nginx-pv` (Retain, hostPath `/var/www/alexraustin`) still
-  names it as its claim. The host directory exists; nothing in the cluster serves it.
+- `ollama-pv`: the live object's hostPath is `/data/ollama`; the manifest that used to declare it said
+  `/var/lib/ollama/`. That manifest is now removed from this repository, so the mismatch no longer bites —
+  but the live object still means `/data/ollama`, which holds **18 GB** of model files (measured 2026-12-14).
+  There is a **second store** at `/var/lib/ollama` — **31 GB**, the default location for a local install, and
+  the path the deleted manifests declared — claimed by no cluster object. The two are distinct: an earlier line
+  here reported their sum (49 GB) against `/data/ollama` alone, which is why that number did not reproduce.
+- `web-services/nginx-pvc` is `Lost`, and its VOLUME column still names **`ollama-pv`** — while `ollama-pv`'s
+  own `claimRef` points at `alice/ollama-pvc`, which is Bound. `nginx-pv` (Retain, hostPath
+  `/var/www/alexraustin`) in turn names `nginx-pvc`. The host directory exists; nothing serves it. Deleting the
+  ollama PV/PVC does not disturb the nginx leftovers (they are already `Lost`), but three objects name each
+  other in ways that only look like a bug once something is removed.
 - `definitions/cert-manager/cluster-issuer.yml` has ACME email `araustincs@gmail.com`; the live
   `letsencrypt-prod` has `geeveloper@gmail.com` and is `Ready=True` with the dashboard Certificate
   hanging off it. Applying this file would change a working issuer's registration identity.

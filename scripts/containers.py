@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Discover the container builds under containers/ and name them from their path.
+
+The naming rule is the whole point of this file, and it is the only place the rule exists.
+Both `.github/workflows/containers.yml` and a human on the box call this script, so the
+name a service gets cannot differ between the two paths.
+
+  service   = a directory under containers/ that holds a Dockerfile or Containerfile,
+              named by its path under containers/ (e.g. "minecraft/smp")
+  package   = <repo-slug>-<service path, '/' -> '-'>            e.g. mir-cluster-minecraft-smp
+  image     = ghcr.io/<account>/<package>:<tag>
+  tags      = the build's short commit SHA, always; "latest" additionally when the build is
+              from the default branch
+  owner     = $IMAGE_OWNER, else parsed from the origin URL
+  repo      = $REPO_SLUG,   else parsed from the origin URL
+
+The path is the only source of truth: a per-directory metadata file would be a second copy of
+the same fact, and it is the copy that goes stale. Discovery uses `git ls-files`, so an
+untracked scratch directory under containers/ is not a service.
+
+Subcommands:
+  list                      show every service, its package, and the tags a build would push
+  select [--base R --head R]  services whose files changed in a revision range (JSON)
+  build [--push] [--sha S --ref REF] SERVICE [SERVICE...]
+  lint                      flag any `image:` line in the manifests that does not name a
+                            package this convention would produce
+"""
+import argparse, json, os, re, subprocess, sys
+
+BUILD_BASES = ('Dockerfile', 'Containerfile')
+CONTAINERS = 'containers'
+
+
+def git(*args, check=True):
+    r = subprocess.run(['git'] + list(args), capture_output=True, text=True)
+    if r.returncode and check:
+        sys.exit('git %s: %s' % (' '.join(args), r.stderr.strip()))
+    return r.stdout
+
+
+def slug(text):
+    text = re.sub(r'[^a-z0-9]+', '-', text.lower())
+    return re.sub(r'-{2,}', '-', text).strip('-')
+
+
+def remote_account_repo():
+    url = git('config', '--get', 'remote.origin.url', check=False).strip()
+    m = re.search(r'github\.com[:/]([^/]+)/([^/.]+)', url)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def naming():
+    r_owner, r_repo = remote_account_repo()
+    owner = os.environ.get('IMAGE_OWNER') or r_owner
+    repo = os.environ.get('REPO_SLUG') or r_repo
+    if not owner or not repo:
+        sys.exit('cannot determine the ghcr account/repository: set IMAGE_OWNER and REPO_SLUG, '
+                 'or point origin at a github.com remote')
+    return owner, slug(repo)
+
+
+def services():
+    owner, repo = naming()
+    files = [f for f in git('ls-files', '-z', CONTAINERS).split('\0') if f]
+    found, taken = [], {}
+    for f in files:
+        parts = os.path.relpath(f, CONTAINERS).split(os.sep)
+        if parts[-1] not in BUILD_BASES:
+            continue
+        name = '/'.join(parts[:-1])
+        package = '-'.join(p for p in [repo, slug(name)] if p)
+        if package in taken:
+            sys.exit('naming collision: %s and %s both map to %s' % (taken[package], name, package))
+        taken[package] = name
+        found.append({'service': name or '.', 'dir': os.path.join(CONTAINERS, name) if name else CONTAINERS,
+                      'dockerfile': f, 'package': package, 'owner': owner,
+                      'context': os.path.dirname(f) or CONTAINERS})
+    return sorted(found, key=lambda s: s['service'])
+
+
+def branch_of(ref):
+    if ref:
+        return re.sub(r'^refs/(heads|tags)/', '', ref.strip()) or None
+    b = git('rev-parse', '--abbrev-ref', 'HEAD', check=False).strip()
+    return b if b and b != 'HEAD' else None
+
+
+def default_branch(explicit):
+    if explicit:
+        return explicit
+    head = git('symbolic-ref', 'refs/remotes/origin/HEAD', check=False).strip()
+    if head:
+        return re.sub(r'^refs/remotes/origin/', '', head)
+    return None
+
+
+def tags_for(sha, ref, explicit_default):
+    """A build always gets its own commit SHA; `latest` moves only on the default branch."""
+    tags = []
+    short = (sha or git('rev-parse', '--short', 'HEAD', check=False)).strip()[:12]
+    if short:
+        tags.append(short)
+    branch, want = branch_of(ref), default_branch(explicit_default)
+    is_default = branch and (branch == want if want else branch in ('master', 'main'))
+    if is_default:
+        tags.append('latest')
+    return tags
+
+
+def changed(base, head):
+    if not base or re.fullmatch(r'0+', base):
+        return None                                    # new branch / manual run: everything
+    ok = subprocess.run(['git', 'merge-base', '--is-ancestor', base, head or 'HEAD'],
+                        capture_output=True, text=True).returncode == 0
+    rng = ['%s..%s' % (base, head or 'HEAD')] if ok else [head or 'HEAD']
+    names = git('diff', '--name-only', *rng).splitlines()
+    return [n for n in names if n]
+
+
+def owning_service(path, svcs):
+    best = None
+    for s in svcs:
+        if path == s['dir'] or path.startswith(s['dir'] + os.sep):
+            if best is None or len(s['dir']) > len(best['dir']):
+                best = s
+    return best
+
+
+def cmd_select(a):
+    svcs = services()
+    names = changed(a.base, a.head)
+    if names is None:
+        picked = svcs
+    else:
+        picked, seen = [], set()
+        for n in names:
+            s = owning_service(n, svcs)
+            if s and s['service'] not in seen:
+                seen.add(s['service']); picked.append(s)
+    if a.json:
+        print(json.dumps([s['service'] for s in picked]))
+    else:
+        for s in picked:
+            print('%-24s %s' % (s['service'], s['package']))
+
+
+def cmd_list(a):
+    svcs = services()
+    tags = tags_for(a.sha, a.ref, a.default_branch)
+    for s in svcs:
+        print('%-24s -> ghcr.io/%s/%s:%s' % (s['service'], s['owner'], s['package'],
+                                             ' :'.join(tags) or '?'))
+        print('%-24s    context=%s dockerfile=%s' % ('', s['context'], s['dockerfile']))
+    if not svcs:
+        print('no service directories found under %s/ (a service = a tracked Dockerfile)' % CONTAINERS)
+
+
+def cmd_build(a):
+    svcs = {s['service']: s for s in services()}
+    tags = tags_for(a.sha, a.ref, a.default_branch)
+    missing = [s for s in a.services if s not in svcs]
+    if missing:
+        sys.exit('not a service under %s/: %s (see `list`)' % (CONTAINERS, ', '.join(missing)))
+    if not tags:
+        sys.exit('no tags could be derived; pass --sha, or run inside a git checkout')
+    for name in a.services:
+        s = svcs[name]
+        refs = ['ghcr.io/%s/%s:%s' % (s['owner'], s['package'], t) for t in tags]
+        build = ['docker', 'build', '-f', s['dockerfile']]
+        for r in refs:
+            build += ['-t', r]
+        build += [s['context']]
+        print(' '.join(build))
+        if a.dry_run:
+            for r in refs:
+                print('docker push %s' % r)
+            continue
+        subprocess.run(build, check=True)
+        if a.push:
+            for r in refs:
+                print('docker push %s' % r)
+                subprocess.run(['docker', 'push', r], check=True)
+
+
+def cmd_lint(a):
+    """Flag name drift this repo can be wrong about.
+
+    Two checks, both about facts that live inside this repository:
+      A service directory whose docker-compose.yml names an image other than the one the rule
+        derives - the compose file and the build are the same thing and must agree.
+      A manifest that names a `<repo-slug>-*` ghcr package no service produces - that is a
+        rename or a typo in a name this repo owns.
+    ghcr images under the same account that come from other repositories (the bot, the site) are
+    reported as "not built here" and are not drift: this file cannot know their names.
+    """
+    owner, repo = naming()
+    svcs = services()
+    ours = {s['package'] for s in svcs}
+    consumed = set()
+    hits, drift, foreign = 0, [], []
+
+    for f in [x for x in git('ls-files', CONTAINERS).split('\n') if x]:
+        if os.path.basename(f) not in ('docker-compose.yml', 'compose.yml', 'compose.yaml'):
+            continue
+        want = [s for s in svcs if os.path.dirname(f) == s['context']]
+        for i, line in enumerate(open(f, encoding='utf-8', errors='replace'), 1):
+            m = re.search(r'^\s*image:\s*(\S+)', line)
+            if not m or not want:
+                continue
+            want_ref = 'ghcr.io/%s/%s' % (owner, want[0]['package'])
+            if m.group(1).split(':')[0] != want_ref:
+                drift.append('%s:%d composes %s; the rule derives %s' % (f, i, m.group(1), want_ref))
+
+    for f in [x for x in git('ls-files', 'definitions', 'deploy').split('\n') if x]:
+        for i, line in enumerate(open(f, encoding='utf-8', errors='replace'), 1):
+            m = re.search(r'^\s*image:\s*(\S+)', line)
+            if not m:
+                continue
+            hits += 1
+            mm = re.match(r'ghcr\.io/([^/]+)/([^:@/]+)', m.group(1))
+            if not mm:
+                continue
+            acc, pkg = mm.groups()
+            if pkg in ours:
+                consumed.add(pkg)
+            elif acc == owner and pkg.startswith(repo + '-'):
+                drift.append('%s:%d names %s/%s; no service under %s/ produces it'
+                             % (f, i, acc, pkg, CONTAINERS))
+            elif acc == owner:
+                foreign.append('%s:%d -> ghcr.io/%s/%s (built elsewhere)' % (f, i, acc, pkg))
+
+    plural = lambda n: '' if n == 1 else 's'
+    print('%d `image:` lines read across %d tracked manifests; %d service%s discovered'
+          % (hits, len([x for x in git('ls-files', 'definitions', 'deploy').split('\n') if x]), len(svcs), plural(len(svcs))))
+    for d in drift:
+        print('  DRIFT %s' % d)
+    for x in foreign:
+        print('  note %s' % x)
+    unused = sorted(ours - consumed)
+    for p in unused:
+        print('  note no manifest in this repo names ghcr.io/%s/%s yet' % (owner, p))
+    if not drift:
+        print('  no naming drift')
+    return 1 if drift else 0
+
+
+def main():
+    # the build identity options are accepted after the subcommand, so a command line reads
+    # left to right: `build --push --sha ... --ref ... minecraft/smp`
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--json', action='store_true', help='machine-readable output where supported')
+    common.add_argument('--sha', help='commit this build is for (Actions: GITHUB_SHA)')
+    common.add_argument('--ref', help='git ref of the build (Actions: GITHUB_REF)')
+    common.add_argument('--default-branch', default=os.environ.get('DEFAULT_BRANCH'))
+
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    sub.add_parser('list', parents=[common])
+    s = sub.add_parser('select', parents=[common]); s.add_argument('--base'); s.add_argument('--head')
+    b = sub.add_parser('build', parents=[common])
+    b.add_argument('services', nargs='+'); b.add_argument('--push', action='store_true'); b.add_argument('--dry-run', action='store_true')
+    sub.add_parser('lint', parents=[common])
+
+    a = p.parse_args()
+    rc = {'list': cmd_list, 'select': cmd_select, 'build': cmd_build, 'lint': cmd_lint}[a.cmd](a)
+    sys.exit(rc or 0)
+
+
+if __name__ == '__main__':
+    main()
