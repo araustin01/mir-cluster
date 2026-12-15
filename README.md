@@ -1,17 +1,16 @@
 # mir-cluster
 
-Cluster configuration for one machine: a desktop at `10.0.0.147` running single-node microk8s
-(v1.31.14 on Ubuntu 22.04.5). It carries the services on this LAN — a Minecraft server, a personal
-website, a Bluesky PDS, an Outline/WireGuard endpoint, a Discord bot, and a CouchDB sync endpoint —
-with MetalLB handing out addresses from a fixed pool and cert-manager issuing TLS through a Cloudflare
-DNS-01 solver.
+Cluster configuration for one machine: a desktop running single-node microk8s. It carries the
+services on this LAN, with MetalLB handing out addresses from a fixed pool and cert-manager
+issuing TLS through a DNS-01 solver. What is running, at which version, and what has drifted is
+recorded in `notes/cluster-state.md`; this file describes the repository, not the workloads.
 
-Everything under `definitions/` is applied by hand with `microk8s kubectl`. There is no GitOps controller
-here and no pipeline that touches the cluster: nothing in this repository applies itself. The one piece of
-automation is `.github/workflows/build.yml`: it builds what a pull request changes under `containers/`,
-and only a push to `master` publishes the result to ghcr. It is a build, not a deploy. The live cluster is the authority on
-what runs; this tree is the intent, and where the two disagree the difference is written down in
-`notes/cluster-state.md` rather than fixed silently.
+Nothing in this repository applies itself. There is no GitOps controller and no pipeline that
+touches the cluster - everything under `definitions/` is applied by hand with `microk8s kubectl`.
+The one automation is `.github/workflows/build.yml`: it builds what a pull request changes under
+`containers/` and publishes to ghcr only on a push to `master`. It is a build, not a deploy. The
+live cluster is the authority on what runs; where it and this tree disagree, the difference is
+recorded in `notes/cluster-state.md` rather than left to pass for intent.
 
 The LLM control plane these services feed is specified in a separate private repository
 (`araustin01/estuary`). Decisions about *this* repository and its workloads belong here, not there:
@@ -20,20 +19,22 @@ one decision, one place, by file path.
 ## Layout
 
 ```
+.github/          the one workflow: build on a pull request, publish on master, never deploy
 definitions/
-  namespaces/     Namespace objects - apply these before anything that uses them
+  namespaces/     Namespace objects - apply before anything that uses them
   claims/         PersistentVolumeClaims
   volumes/        PersistentVolumes (static, hostPath, retain)
-  deployments/    Deployments (minecraft/, and one file per other workload)
-  services/       Services (minecraft/, one file per other service)
+  deployments/    Deployments - one file, or one directory, per workload
+  services/       Services - same shape as deployments/
   pools/          MetalLB IPAddressPool and L2Advertisement
   cert-manager/   ClusterIssuer, Certificate, Ingress
   configs/        ConfigMaps and env files - **gitignored**
   secrets/        Secret manifests - **gitignored**, not described in this repository
-containers/       docker builds that run on this host; not cluster objects
-deploy/           per-ticket manifest bundles, applied by hand in filename order, each with its runbook
+containers/       build contexts for images built on this host; not cluster objects
+deploy/           per-ticket bundles, applied by hand in filename order, each with a runbook
+scripts/          the single place an image name is derived from its path under containers/
 local/            operator notes kept out of the repository on purpose (gitignored)
-notes/            internal working notes - measured state, naming, workflow traps
+notes/            internal notes - measured state, naming, workflow traps, registry behaviour
 ```
 
 `git ls-files` is the authority on what is tracked. `definitions/configs/`, `definitions/secrets/`,
@@ -49,19 +50,21 @@ microk8s kubectl apply         -f definitions/<dir>/<file>.yml
 microk8s kubectl -n <ns> get <kind> <name> -o yaml                       # verify - always
 ```
 
-The rule that shapes the whole repository: `apply` rewrites **every** object a file declares, not only
-what changed.
+A bundle goes in filename order, and a namespace before the objects that use it. The rule that
+shapes this whole repository: `apply` rewrites **every** object a file declares, not only what
+changed. A manifest is therefore a complete statement of the object it names - nothing is inherited
+and nothing is patched in place.
 
 ## Images
 
-One image is built here, from `containers/minecraft/smp/`, and published to ghcr under a name derived from
-the path: `ghcr.io/araustin01/minecraft-smp`. `scripts/containers.py` is the only place that name
-is derived - it prints it, the workflow builds it, and `... lint` fails if a manifest and the rule disagree.
-Everything else these manifests pull is public, version-pinned software, or an image built in another
-repository. See `notes/images.md`.
+An image name is derived from its path: `containers/<a>/<b>/` builds and publishes as one package
+under this account. `scripts/containers.py` is the only place that derivation exists - it prints the
+name, the workflow builds what it reports, and `... lint` fails when a manifest and the rule
+disagree. Everything else a manifest pulls is public upstream software, or an image built in another
+repository.
 
-## Further reading
+## Notes, deliberately kept out of this file
 
-- `notes/` - internal notes, written against this box: what is actually running and what has drifted
-  (`cluster-state.md`), how a change is made and what bites (`workflow.md`), how the registry and its
-  packages behave (`images.md`), and why four similar names mean four different things (`naming.md`).
+`notes/cluster-state.md` - measured state and drift. `notes/workflow.md` - how a change is made and
+what bites. `notes/images.md` - how the registry behaves here and which checks mislead.
+`notes/naming.md` - why four similar names mean four different things.
