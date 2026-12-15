@@ -2,6 +2,15 @@
 
 Internal working note for this cluster. Not needed to read or apply the manifests; README.md is the only public-facing summary. The state below was measured against this box; re-derive it before trusting it.
 
+## Host and platform
+
+Measured 2026-12-15, re-derive with `microk8s kubectl get nodes -o wide` and
+`microk8s kubectl version`. One node: `localhost.localdomain`, `Ready`, 418 d old, internal address
+`10.0.0.147`. Kubernetes **v1.31.14**, `containerd://1.6.28`, `Ubuntu 24.04.4 LTS`, kernel
+`6.8.0-138-generic`. The public README used to state `Ubuntu 22.04.5` in its opening line; that was
+stale - the node reports 24.04.4. Platform facts belong here, not in the README, because they are
+measurements and they move.
+
 ## What is running
 
 Measured 2026-12-14 by listing every object kind this repository declares against the live cluster. The
