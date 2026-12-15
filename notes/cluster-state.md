@@ -22,8 +22,8 @@ commands to re-derive every table on this page are at the bottom.
 | `web-services` | `pds` | `ghcr.io/bluesky-social/pds:0.4.5027` (public image, version-pinned tag) | LoadBalancer `10.0.0.241` |
 | `web-services` | `outline-server` | `quay.io/outline/shadowbox@sha256:545c...` | LoadBalancer `10.0.0.242` via `outline-proxy` |
 | `alice` | `livesync-couchdb` | `couchdb:3.4.3` | LoadBalancer `10.0.0.243:5984`, one replica. Its three manifests are tracked and committed (`04f4b22`) - an earlier revision of this note called them staged-but-uncommitted, which was true at the moment of that measurement and is not now. |
-| `alice` | - (ollama is not running) | - | `ollama-service` NodePort `11434:30434` still exists with **no endpoints** (`selectors app=ollama`, no workload matches it); `ollama-pvc`/`ollama-pv` (20 GiB claim, hostPath `/data/ollama`, which holds **18 GB** of model files as measured 2026-12-14) stay Bound. The manifests were removed from this repository on 2026-12-14; the live objects were left for the operator to delete. Four ConfigMaps (`ollama-config`, `-performance-config`, `-startup-script`, `-client-scripts`) are also still live in `alice`; their source files are in the gitignored `definitions/configs/ollama/`, which stays on disk. |
-| `minecraft` | - (no Deployment runs) | `ghcr.io/araustin01/minecraft-smp`, built here by `.github/workflows/build.yml` (**the package exists but has no tag to pull**: the CI run under this name, Actions `49456354380`, failed at its push with `error from registry: denied`, and `tags/list` answers 200 with `tags: null`, so the manifests here would not pull today. It is `visibility=public`, which is why these manifests need no `imagePullSecrets`; if it is ever made private they will. The earlier run under the pre-amendment name did publish a tag, and that name is gone from the registry. One older image, the tag `mc-smp` inside the `mir-registry` package, is named by nothing and stays until the operator deletes it — all of it is recorded, with its measurements, in `notes/images.md`) | `plus-service` LoadBalancer `10.0.0.240:25567` holds the address with **no pods behind it** |
+| `alice` | - (ollama is not running) | - | `ollama-service` NodePort `11434:30434` still exists with **no endpoints** (`selectors app=ollama`, no workload matches it); `ollama-pvc`/`ollama-pv` (20 GiB claim, hostPath `/data/ollama`, which holds **18 GB** of model files as measured 2026-12-14) stay Bound. The manifests were removed from this repository on 2026-12-14. On 2026-12-15 the endpoint-less `ollama-service` and the four ConfigMaps (`ollama-config`, `-performance-config`, `-startup-script`, `-client-scripts`) were deleted: nothing referenced them (16 workloads scanned, 0 hits; the only object naming `ollama-service` was one of those ConfigMaps), and their sources stay on disk in the gitignored `definitions/configs/ollama/`. Every deleted object was dumped to `local/pruned-2026-12-15/` first. What remains in `alice` is only `ollama-pvc`/`ollama-pv` (Bound, `Retain`, hostPath `/data/ollama`), held pending the operator decision on the model files recorded in Drift below. |
+| `minecraft` | - (no Deployment runs) | `ghcr.io/araustin01/minecraft-smp`, built here by `.github/workflows/build.yml` (**no Deployment runs; the image is pullable**: this workflow publishes `<sha>` and moves `latest` on every master build, and a pod pulling `latest` through `ghcr-secret` was proved on 2026-12-15, so these manifests would pull if they were applied. The package is `visibility=public`, which is why they need no `imagePullSecrets`; if it is ever made private they will. The earlier failure under the pre-amendment name, and the `mc-smp` tag inside the `mir-registry` package that nothing names, are recorded with their measurements in `notes/images.md`) | `plus-service` LoadBalancer `10.0.0.240:25567` holds the address with **no pods behind it** |
 | `kube-system`, `metallb-system`, `cert-manager` | microk8s add-ons, MetalLB 0.13.3, cert-manager 1.13.3 | - | dashboard NodePort; pool `default` = `10.0.0.240-10.0.0.250`, 4 of 11 addresses held (`.240-.243`) |
 
 Add-ons enabled: `cert-manager dashboard dns ha-cluster helm3 hostpath-storage metallb metrics-server`.
@@ -59,14 +59,30 @@ that stopped, and only you know which.
 - `ollama-pv`: the live object's hostPath is `/data/ollama`; the manifest that used to declare it said
   `/var/lib/ollama/`. That manifest is now removed from this repository, so the mismatch no longer bites —
   but the live object still means `/data/ollama`, which holds **18 GB** of model files (measured 2026-12-14).
-  There is a **second store** at `/var/lib/ollama` — **31 GB**, the default location for a local install, and
-  the path the deleted manifests declared — claimed by no cluster object. The two are distinct: an earlier line
-  here reported their sum (49 GB) against `/data/ollama` alone, which is why that number did not reproduce.
-- `web-services/nginx-pvc` is `Lost`, and its VOLUME column still names **`ollama-pv`** — while `ollama-pv`'s
-  own `claimRef` points at `alice/ollama-pvc`, which is Bound. `nginx-pv` (Retain, hostPath
-  `/var/www/alexraustin`) in turn names `nginx-pvc`. The host directory exists; nothing serves it. Deleting the
-  ollama PV/PVC does not disturb the nginx leftovers (they are already `Lost`), but three objects name each
-  other in ways that only look like a bug once something is removed.
+  There is a **second store** at `/var/lib/ollama` — **31 GB**, the default location for a local
+  install, and the path the deleted manifests declared — claimed by no cluster object. The two are
+  distinct: an earlier line here reported their sum (49 GB) against `/data/ollama` alone, which is
+  why that number did not reproduce.
+  Re-measured 2026-12-15. `/data/ollama` holds 3 model manifests — `glm-4.7-flash:latest` (one 17.7
+  GB blob) plus `glm-5:cloud` and `minimax-m2.5:cloud`, which are cloud references and carry no
+  local weights. `/var/lib/ollama` holds 5 from the 2024 install: `llama2:7b-chat-q4_0`,
+  `llama2:13b-chat-q4_0`, `codellama:13b-instruct-q4_0`, `gpt-oss:latest`, `tinyllama:latest`.
+  Exactly one blob is shared between the two stores, and no ollama process runs on the box. Note
+  that deleting the PV/PVC frees no disk: a `Retain` hostPath PV only stops naming the directory.
+  The 49 GB is reclaimed only by removing the directories themselves.
+- ~~`web-services/nginx-pvc` / `nginx-pv`~~ — deleted 2026-12-15; both were dumped to
+  `local/pruned-2026-12-15/` first. They were the confusing part of the old inventory. `nginx-pvc`
+  was `Lost` with a VOLUME column naming `ollama-pv`, which is in fact Bound to `alice/ollama-pvc`;
+  `nginx-pv` was `Released` with a claimRef naming **`default/nginx-pvc`** — a third namespace,
+  which is why it never bound. The columns read like a binding; only the claimRef says otherwise.
+  Nothing referenced either object and no data was touched.
+  The alexraustin site itself remains **declared and unapplied** —
+  `definitions/deployments/alexraustin-deployment.yml`,
+  `definitions/services/alexraustin-nginx-service.yml`,
+  `definitions/claims/alexraustin-persistent-volume-claim.yml`,
+  `definitions/volumes/alexraustin-persistent-volume.yml` — and `/var/www/alexraustin` holds one
+  file, `index.html` of 648 bytes dated Jun 2024. Whether to bring the site up or retire those
+  manifests is an operator call.
 - `definitions/cert-manager/cluster-issuer.yml` has ACME email `araustincs@gmail.com`; the live
   `letsencrypt-prod` has `geeveloper@gmail.com` and is `Ready=True` with the dashboard Certificate
   hanging off it. Applying this file would change a working issuer's registration identity.
