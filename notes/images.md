@@ -74,8 +74,16 @@ know their names.
 
 So a pull request has to build before it can merge, and nothing reaches the registry except a commit that
 actually reached master — a PR may not move `latest`, and an unmerged commit may not claim a tag at all.
-The decision is made once, in a `Does this run publish?` step, and the build step is the same command with
+The decision is made once, in a `publish?` step, and the build step is the same command with
 or without `--push`.
+
+A push that changes nothing under `containers/` publishes nothing, and that is the ordinary case: `select`
+answers `[]`, so the build job is skipped and no image is built either. On 2026-12-15 two pushes of
+documentation (`938a0f1`, `f526716`) looked like a publish that had been switched off — Actions reported
+the select job `success` and the build job `skipped`, and the skipped job is even titled `matrix.service`,
+because an unevaluated matrix never fills in a job name. Nothing had been built, so there was nothing to
+publish. The run page now states the count and the decision in a step summary, so this is not re-inferred
+from a greyed-out job.
 
 Three things in it are load-bearing and were not obvious:
 

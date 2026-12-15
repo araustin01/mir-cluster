@@ -42,7 +42,7 @@ env:
 
 jobs:
   select:
-    name: Pick the services this change touches, and check the naming rule
+    name: select
     runs-on: ubuntu-latest
     outputs:
       services: ${{ steps.matrix.outputs.services }}
@@ -56,17 +56,17 @@ jobs:
 
       # The names this repository would build, and the tags those builds get. Printed first so a
       # failing run starts from the rule, not from a build error three minutes later.
-      - name: What this repository would build
+      - name: list
         run: python3 scripts/containers.py list
 
       # The self-check that keeps the rule from drifting: every `image:` line under definitions/ and
       # deploy/ has to name a package this rule produces, and no service's own docker-compose.yml
       # may name something else. A PR that renames an image without renaming its directory fails
       # here, before anything is built.
-      - name: Check the naming rule against the manifests
+      - name: lint
         run: python3 scripts/containers.py lint
 
-      - name: Choose the revision range to diff
+      - name: range
         id: range
         run: |
           case "$GITHUB_EVENT_NAME" in
@@ -83,13 +83,22 @@ jobs:
               echo "base=" >>"$GITHUB_OUTPUT" ;;
           esac
 
-      - name: Work out which services changed
+      - name: matrix
         id: matrix
         run: |
           python3 scripts/containers.py select --json \
             --base "${{ steps.range.outputs.base }}" --head "$GITHUB_SHA" > services.json
           echo "services=$(cat services.json)" >>"$GITHUB_OUTPUT"
           cat services.json
+          # and say it on the run page: an empty list is the build job being skipped, which
+          # otherwise looks like a run that built something
+          python3 - <<'SUM' >>"$GITHUB_STEP_SUMMARY"
+          import json
+          names = json.load(open("services.json"))
+          state = "skipped: no service under containers/ changed" if not names else "will build"
+          print("services changed: %d -> build job %s" % (len(names), state))
+          [print("- %s" % s) for s in names]
+          SUM
         # An empty list means the build job is skipped. That is not a failed check: a required
         # status check accepts "successful, skipped, or neutral" (GitHub, About protected branches),
         # so a change that touches no image cannot block its own merge on a check that never ran.
@@ -108,7 +117,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Does this run publish?
+      - name: publish?
         id: publish
         # The one place that decides it, so the build step stays identical either way.
         # A PR never publishes: an unmerged commit must not claim a tag, and `latest` in particular
@@ -123,7 +132,7 @@ jobs:
           echo "on=$on" >>"$GITHUB_OUTPUT"
           echo "publish: $on (event $GITHUB_EVENT_NAME, ref $GITHUB_REF_NAME)"
 
-      - name: Log in to ghcr
+      - name: login
         if: steps.publish.outputs.on == 'true'
         uses: docker/login-action@v3
         with:
@@ -132,7 +141,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build${{ steps.publish.outputs.on == 'true' && ' and push' || '' }} ${{ matrix.service }}
+      - name: build${{ steps.publish.outputs.on == 'true' && ' and push' || '' }}
         run: |
           args=(build)
           if [ "${{ steps.publish.outputs.on }}" = "true" ]; then args+=(--push); fi
@@ -142,6 +151,6 @@ jobs:
             --sha "$GITHUB_SHA" --ref "$GITHUB_REF" \
             "${{ matrix.service }}"
 
-      - name: What the registry has now
+      - name: verify
         if: steps.publish.outputs.on == 'true'
         run: python3 scripts/containers.py list
