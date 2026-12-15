@@ -116,17 +116,6 @@ jobs:
           # the runner's own token, scoped to this repository by the permissions: block above
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # TEMPORARY (ES-044): `docker push` answers this failure with one word, `denied`, which
-      # names neither the request nor the reason. This asks the three questions separately and lets
-      # the registry say it in its own words: can the credential see the repository, may it be given
-      # a push scope, and will the registry take the first write of a push. Nothing is written: no tag
-      # is created, and an upload session that is never completed leaves no version behind.
-      # Remove it when the run that publishes also prints 202 here.
-      - name: token scope
-        if: steps.may.outputs.on == 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/containers.py probe ${{ matrix.service }}
       - name: build${{ steps.may.outputs.on == 'true' && ' and push' || '' }}
         # The step says "build" because building is unconditional. The log says which references
         # were published, which were already there, and which were pushed because the registry did

@@ -176,11 +176,21 @@ def owning_service(path, svcs):
 #
 # The credential is read from the environment: $GITHUB_TOKEN in Actions, GHCR_TOKEN by hand. Three
 # forms are tried in order and the one that answered is printed, because they are not
-# interchangeable. Measured today with the current pull PAT, `Basic oauth:<PAT>` is the form that
-# mints the pull token. An anonymous request is refused on this account's packages. An earlier probe
-# of a different PAT saw `Basic oauth:` get 401, so the ladder keeps trying rather than trusting the
-# first form; the Actions token is not a PAT, so whether it mints is stated by a run of this script,
-# not assumed here.
+# interchangeable. Measured with the current pull PAT, `Basic oauth:<PAT>` is the form that mints
+# the pull token; an anonymous request is refused on this account's packages; an earlier probe of a
+# different PAT saw `Basic oauth:` get 401, so the ladder keeps trying rather than trusting the
+# first form. The Actions token is not a PAT, and "does it mint at all" is the question a publish
+# failure hinged on, so it is answered from a run rather than assumed: on 2026-12-15 a real Actions
+# run minted with `basic-oauth`, and the registry accepted a write with that token
+# (`POST <repo>/blobs/uploads/` -> 202). The same form answered for both credentials.
+#
+# The first entry in MANIFEST_TYPES is load-bearing, and the four are not interchangeable. The image
+# this repository pushes is an OCI **index** -- a one-element one, for a single platform -- and
+# measured against a tag that was published at that moment: accepting `oci.image.index` answers 200;
+# accepting only `docker.manifest.list.v2` answers 404; accepting only the two single-image types
+# answers 404; sending no Accept header at all answers 404. So a hand-written curl can report a
+# published image as missing while this script reports it present with its digest. When the two
+# disagree, believe the script and check the headers, not the registry.
 MANIFEST_TYPES = ','.join([
     'application/vnd.oci.image.index.v1+json',
     'application/vnd.oci.image.manifest.v1+json',
