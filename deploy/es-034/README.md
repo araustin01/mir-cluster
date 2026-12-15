@@ -17,6 +17,17 @@ protects the ledger).
    by `type: DirectoryOrCreate`. It is on the share, outside the repository tree. Change that line if
    the location is wrong.
 
+
+Verified 2026-12-15, read-only: `00-namespace.yaml` validates against the API server. The other
+  three files can only be server-validated **after** the namespace exists - before it,
+  `--dry-run=server` returns `namespaces "estuary" not found` for every object in them. That is not
+  a defect in the manifests and it is not a reason to skip step 2; it is why step 1 comes first.
+
+The dump path was checked rather than assumed: `/shared/sandbox/estuary-backups` does not exist
+  yet, its parent `/shared/sandbox` is `drwxrwxrwx` owned by `araustin`, and `findmnt -T /shared`
+  resolves to `/` on `ext4` - a local filesystem, not a network mount - so the kubelet can create
+  it under `type: DirectoryOrCreate`.
+
 ## Apply
 
 `microk8s kubectl apply -f deploy/es-034/` — namespace, Postgres, both Services, the probe, the

@@ -51,6 +51,28 @@ cluster is the authority on what runs.
 | `definitions/cert-manager/dashboard-ingress.yml` | Ingress `default/dashboard-ingress` (the add-on is disabled anyway) |
 | `definitions/namespaces/network-namespace.yml` | Namespace `network` |
 
+
+Measured again 2026-12-15 with `microk8s kubectl apply -R -f definitions/ --dry-run=server`, which
+  mutates nothing and answers the question directly. Objects reported `created` (declared here,
+  absent from the cluster): the four `ollama-*` ConfigMaps - their sources are untracked but on
+  disk under the gitignored `definitions/configs/`; Deployments `nginx-deployment`,
+  `our-deployment`, `plus-deployment`, `smp-deployment`; Services `nginx-service`, `our-service`,
+  `smp-service`, `smplive-service`; `namespace/network`; `nginx-pv` and `nginx-pvc`;
+  `secret/ghcr-secret` **in `default`**, because `definitions/secrets/ghcr-secret.yml` is a
+  template with no `namespace:` field (the live copies live in `discord-bots`, `minecraft`,
+  `web-services`, applied per namespace); and `ingress/kubernetes-dashboard`, which the disabled
+  `ingress` add-on would accept and ignore. Everything else reported `unchanged`;
+  `letsencrypt-prod` and `cloudflare-api-token-secret` reported `configured`, which is the drift
+  noted below - a blanket apply would push it.
+
+**The trap this sets:** `apply -R -f definitions/` is not a safe housekeeping command. Run today it
+  would re-create the ollama ConfigMaps and the nginx PV/PVC deleted on 2026-12-15 and drop a pull
+  Secret into `default`. Apply the files you mean, by name.
+
+The reverse direction, same day: for every Service, workload, ConfigMap, Secret, PVC and Ingress in
+  the app namespaces, grep this tree for its name. What is live and named by nothing:
+  `alice/ollama-pvc` with its Bound PV, and `kube-root-ca.crt` in every namespace, which the
+  control plane makes itself. There are no undeclared workloads.
 ## Drift between this repository and the cluster
 
 Measured 2026-12-14. Each line is an observation, not a recommendation; several are the residue of work
