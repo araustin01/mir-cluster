@@ -30,12 +30,30 @@ untracked scratch directory under containers/ is not a service.
 
 Subcommands:
   list                      show every service, its package, and the tags a build would push
-  select [--base R --head R]  services whose files changed in a revision range (JSON)
-  build [--push] [--sha S --ref REF] SERVICE [SERVICE...]
+  select [--base R --head R]  services whose files changed in a revision range (JSON). An empty
+                            --base answers with every service, which is what a run that builds
+                            everything passes.
+  build [--push] [--push-always] [--sha S --ref REF] SERVICE [SERVICE...]
+                            docker build, then publish. `--push` asks the registry about each ref
+                            first and skips one it already has; `--push-always` pushes regardless.
+  published [--sha S --ref REF] SERVICE [SERVICE...]
+                            what the registry holds for the refs this build would push. A report;
+                            it decides nothing and its exit code means nothing.
   lint                      flag any `image:` line in the manifests that does not name a
                             package this convention would produce
+
+Publishing is decided by asking the registry, not by looking at what changed: `--push` publishes a
+ref the registry does not already have and leaves one it does. What is compared is the **ref**, not
+the image bytes — a plain `docker build` cannot know its own manifest digest before pushing, and the
+thing worth avoiding is republishing a commit that was already published. Because the ref is the
+short SHA of the commit that built it, that reads as: every commit on the default branch gets a
+package, and re-running the same commit does not push again. A merge commit has its own SHA, so it
+publishes even when it changed no file — that is the case a path filter got wrong, where a merge
+whose tree matched the push before it built nothing and published nothing.
+
+A push can still be forced: `--push-always` skips the question entirely.
 """
-import argparse, json, os, re, subprocess, sys
+import argparse, base64, json, os, re, subprocess, sys, urllib.error, urllib.request
 
 BUILD_BASES = ('Dockerfile', 'Containerfile')
 CONTAINERS = 'containers'
@@ -139,6 +157,131 @@ def owning_service(path, svcs):
     return best
 
 
+# --- what the registry already holds ---------------------------------------------------------
+# `GET /v2/<name>/manifests/<reference>` answers for a tag or a digest, and its 404 body names the
+# reason. Measured against this account on 2026-12-15, with the credential the cluster already
+# carries and never prints:
+#   200 + Docker-Content-Digest ......... the tag exists
+#   404 MANIFEST_UNKNOWN ................ no such tag - also what a package holding no tags answers
+#   404 for tags/list, NAME_UNKNOWN elsewhere .. the package itself is gone
+# Both 404 reasons mean "nothing is published under this ref", which is the publish condition, so
+# they are treated alike. A package with no versions still accepts a new push, which is the case
+# `minecraft-smp` is in today.
+#
+# Anything that is not one of those answers is not an answer: it is reported as unknown and the push
+# happens anyway. A publish we did not need costs a duplicate tag; a publish skipped on a bad answer
+# leaves the default branch with no package, and that is the one nobody notices. The same refs with
+# no credential answered 401 and 403 - read as unknown, never as absent - which is why asking with
+# no credential cannot clear the publish.
+#
+# The credential is read from the environment: $GITHUB_TOKEN in Actions, GHCR_TOKEN by hand. Three
+# forms are tried in order and the one that answered is printed, because they are not
+# interchangeable. Measured today with the current pull PAT, `Basic oauth:<PAT>` is the form that
+# mints the pull token. An anonymous request is refused on this account's packages. An earlier probe
+# of a different PAT saw `Basic oauth:` get 401, so the ladder keeps trying rather than trusting the
+# first form; the Actions token is not a PAT, so whether it mints is stated by a run of this script,
+# not assumed here.
+MANIFEST_TYPES = ','.join([
+    'application/vnd.oci.image.index.v1+json',
+    'application/vnd.oci.image.manifest.v1+json',
+    'application/vnd.docker.distribution.manifest.v2+json',
+    'application/vnd.docker.distribution.manifest.list.v2+json',
+])
+ABSENT_CODES = ('NAME_UNKNOWN', 'MANIFEST_UNKNOWN')
+
+
+def ci(msg):
+    """Fold a header mapping to a lower-case dict: urllib's own mapping is case-insensitive and a
+    plain dict is not, and the only thing in it we want (Docker-Content-Digest) is easy to miss."""
+    return {k.lower(): v for k, v in (msg or {}).items()}
+
+
+def get_url(url, headers=None, timeout=20):
+    """GET, and hand back (status, body, headers). Status None means a transport failure."""
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.getcode(), r.read(), ci(r.headers)
+    except urllib.error.HTTPError as e:                  # a real response: 404 and friends
+        return e.code, e.read() or b'', ci(e.headers)
+    except Exception as exc:                             # DNS, TLS, timeout: not an answer
+        return None, str(exc).encode(), {}
+
+
+def pull_token(repo, secret):
+    """A pull-scoped token for one repository: (token or None, which form answered, detail)."""
+    url = 'https://ghcr.io/token?service=ghcr.io&scope=repository:%s:pull' % repo
+    forms = []
+    if secret:
+        basic = base64.b64encode(b'oauth:' + secret.encode()).decode()
+        forms.append(('basic-oauth', 'Basic ' + basic))
+        forms.append(('bearer-raw', 'Bearer ' + secret))
+    forms.append(('anonymous', None))
+    tried = []
+    for how, hdr in forms:
+        code, body, _ = get_url(url, {'Authorization': hdr} if hdr else None)
+        if code == 200:
+            tok = json.loads(body or b'{}').get('token')
+            if tok:
+                return tok, how, 'minted'
+            tried.append('%s returned no token' % how)
+        else:
+            tried.append('%s: %s' % (how, code if code else 'unreachable'))
+    return None, 'none', '; '.join(tried)
+
+
+def ref_state(repo, tag, secret=None):
+    """One tag, asked of the registry: (present | absent | unknown, what makes it that)."""
+    tok, how, detail = pull_token(repo, secret)
+    headers = {'Accept': MANIFEST_TYPES}
+    if tok:
+        headers['Authorization'] = 'Bearer ' + tok
+    code, body, hdrs = get_url('https://ghcr.io/v2/%s/manifests/%s' % (repo, tag), headers)
+    if code == 200:
+        digest = hdrs.get('docker-content-digest') or '?'
+        return 'present', 'digest %s (credential: %s)' % (digest, how)
+    if code == 404:
+        reason = ''
+        try:
+            errs = json.loads(body or b'{}').get('errors') or []
+            reason = errs[0].get('code') or '' if errs else ''
+        except Exception:
+            pass
+        if reason in ABSENT_CODES or not reason:
+            return 'absent', '%s (credential: %s)' % (reason or 'a 404 with no reason given', how)
+        return 'unknown', 'HTTP 404 %s' % reason
+    if code == 401:
+        return 'unknown', 'no pull credential worked (%s)' % detail
+    if code is None:
+        return 'unknown', 'registry unreachable: %s' % body.decode(errors='replace')[:120]
+    return 'unknown', 'HTTP %s' % code
+
+
+def pull_secret():
+    """The credential to ask with, if the environment carries one."""
+    return os.environ.get('GITHUB_TOKEN') or os.environ.get('GHCR_TOKEN')
+
+
+def targets_for(s, tags):
+    """(repo, tag, ref) for everything a build of this service would publish."""
+    repo = '%s/%s' % (s['owner'], s['package'])
+    return [(repo, t, 'ghcr.io/%s:%s' % (repo, t)) for t in tags]
+
+
+def cmd_published(a):
+    """Report what the registry holds for the refs this build would push. Decides nothing."""
+    svcs = {s['service']: s for s in services()}
+    tags = tags_for(a.sha, a.ref, a.default_branch) or ['<no-commit-derived>']
+    secret = pull_secret()
+    for name in a.services:
+        if name not in svcs:
+            sys.exit('not a service under %s/: %s (see `list`)' % (CONTAINERS, name))
+        for repo, tag, ref in targets_for(svcs[name], tags):
+            state, detail = ref_state(repo, tag, secret)
+            print('%-58s %-8s %s' % (ref, state.upper(), detail))
+    return 0
+
+
 def cmd_select(a):
     svcs = services()
     names = changed(a.base, a.head)
@@ -176,23 +319,43 @@ def cmd_build(a):
         sys.exit('not a service under %s/: %s (see `list`)' % (CONTAINERS, ', '.join(missing)))
     if not tags:
         sys.exit('no tags could be derived; pass --sha, or run inside a git checkout')
+    if a.push_always:
+        a.push = True                       # --push-always is a push that declines to ask
+    secret = pull_secret()
     for name in a.services:
         s = svcs[name]
-        refs = ['ghcr.io/%s/%s:%s' % (s['owner'], s['package'], t) for t in tags]
+        targets = targets_for(s, tags)
         build = ['docker', 'build', '-f', s['dockerfile']]
-        for r in refs:
-            build += ['-t', r]
+        for _, _, ref in targets:
+            build += ['-t', ref]
         build += [s['context']]
         print(' '.join(build))
         if a.dry_run:
-            for r in refs:
-                print('docker push %s' % r)
+            # the probe runs in a dry run too: it is a read, and the plan is only worth reading if
+            # it also names the push the registry would veto
+            for repo, tag, ref in targets:
+                if not a.push:
+                    print('no push: %s is not a publish' % ref)
+                    continue
+                if a.push_always:
+                    print('push %s: forced by --push-always, the registry is not asked' % ref)
+                    continue
+                state, detail = ref_state(repo, tag, secret)
+                print('%-4s %s: %s' % ('push' if state != 'present' else 'SKIP', ref, detail))
             continue
         subprocess.run(build, check=True)
         if a.push:
-            for r in refs:
-                print('docker push %s' % r)
-                subprocess.run(['docker', 'push', r], check=True)
+            for repo, tag, ref in targets:
+                if not a.push_always:
+                    state, detail = ref_state(repo, tag, secret)
+                    if state == 'present':
+                        print('skip %s: already published (%s)' % (ref, detail))
+                        continue
+                    if state == 'unknown':
+                        print('push %s: the registry did not answer (%s), publishing anyway'
+                              % (ref, detail))
+                print('docker push %s' % ref)
+                subprocess.run(['docker', 'push', ref], check=True)
 
 
 def cmd_lint(a):
@@ -277,11 +440,18 @@ def main():
     sub.add_parser('list', parents=[common])
     s = sub.add_parser('select', parents=[common]); s.add_argument('--base'); s.add_argument('--head')
     b = sub.add_parser('build', parents=[common])
-    b.add_argument('services', nargs='+'); b.add_argument('--push', action='store_true'); b.add_argument('--dry-run', action='store_true')
+    b.add_argument('services', nargs='+')
+    b.add_argument('--push', action='store_true', help='publish refs the registry does not have')
+    b.add_argument('--push-always', action='store_true',
+                   help='push without asking the registry (implies --push)')
+    b.add_argument('--dry-run', action='store_true')
+    q = sub.add_parser('published', parents=[common])
+    q.add_argument('services', nargs='+')
     sub.add_parser('lint', parents=[common])
 
     a = p.parse_args()
-    rc = {'list': cmd_list, 'select': cmd_select, 'build': cmd_build, 'lint': cmd_lint}[a.cmd](a)
+    rc = {'list': cmd_list, 'select': cmd_select, 'build': cmd_build, 'published': cmd_published,
+          'lint': cmd_lint}[a.cmd](a)
     sys.exit(rc or 0)
 
 
