@@ -7,8 +7,9 @@ recorded in `notes/cluster-state.md`; this file describes the repository, not th
 
 Nothing in this repository applies itself. There is no GitOps controller and no pipeline that
 touches the cluster - everything under `definitions/` is applied by hand with `microk8s kubectl`.
-The one automation is `.github/workflows/build.yml`: it builds what a pull request changes under
-`containers/` and publishes to ghcr only on a push to `master`. It is a build, not a deploy. The
+The one automation is `.github/workflows/build.yml`: it builds every image under
+`containers/` on a pull request, and publishes to ghcr on a push to `master` - and only for a
+reference the registry does not already hold. It is a build, not a deploy. The
 live cluster is the authority on what runs; where it and this tree disagree, the difference is
 recorded in `notes/cluster-state.md` rather than left to pass for intent.
 
@@ -19,7 +20,7 @@ one decision, one place, by file path.
 ## Layout
 
 ```
-.github/          the one workflow: build on a pull request, publish on master, never deploy
+.github/          the one workflow: always build, publish on master, never deploy
 definitions/
   namespaces/     Namespace objects - apply before anything that uses them
   claims/         PersistentVolumeClaims

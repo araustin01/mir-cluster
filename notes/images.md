@@ -68,37 +68,74 @@ know their names.
 
 | Trigger | Selects | Builds | Publishes |
 | --- | --- | --- | --- |
-| `pull_request` → master | the PR's own diff (`base.sha..merge`) | yes | **no** |
-| `push` → master | the range the push moved (`event.before..sha`) | yes | yes |
-| `workflow_dispatch` | everything under `containers/` | yes | yes |
+| `pull_request` → master | everything under `containers/` | yes | **no** |
+| `push` → master | everything under `containers/` | yes | per reference, asked of the registry |
+| `workflow_dispatch` | everything under `containers/` | yes | same as a push to master |
 
-So a pull request has to build before it can merge, and nothing reaches the registry except a commit that
-actually reached master — a PR may not move `latest`, and an unmerged commit may not claim a tag at all.
-The decision is made once, in a `publish?` step, and the build step is the same command with
-or without `--push`.
+A pull request has to build before it can merge, and nothing reaches the registry except a commit that
+actually reached master: a PR may not move `latest`, and an unmerged commit may not claim a tag at all.
+That policy is stated once, in a step called `may push?`. Whether a *particular* reference needs a push
+is a different question, and it is asked of the registry, per tag, by `containers.py build --push`.
 
-A push that changes nothing under `containers/` publishes nothing, and that is the ordinary case: `select`
-answers `[]`, so the build job is skipped and no image is built either. On 2026-12-15 two pushes of
-documentation (`938a0f1`, `f526716`) looked like a publish that had been switched off — Actions reported the
-select job `success` and the build job `skipped`, and the skipped job is even titled `matrix.service`,
-because an unevaluated matrix never fills in a job name. Nothing had been built, so there was nothing to
-publish. The run page now states the count and the decision in a step summary, so this is not re-inferred
-from a greyed-out job.
+The build itself is conditional on nothing. There is no `paths:` filter and no revision range anywhere in
+the workflow; both were removed on 2026-12-15, after they were mistaken for a broken publish twice in two
+days:
+
+- A path filter answers a question the publish does not ask. The tag is the commit's short SHA, so "has
+  this commit been published?" is one `GET` away, and the diff cannot see the cases that matter: a merge
+  commit changes no file and still needs a package under its own SHA, and two different commits can build
+  the same image.
+- A revision range needs history to diff, which needs `fetch-depth: 0`. With the question gone the shallow
+  checkout is enough: `select` is called with `--base ""` — the script's "no range" answer — and the
+  `range` step is gone.
+
+Before the change, two pushes of documentation (`938a0f1`, `f526716`) looked like a publish that had been
+switched off: Actions reported the select job `success` and the build job `skipped`, and that job was
+titled `matrix.service` because an unevaluated matrix never fills in a job name. Nothing had been built,
+so nothing was published. A run no longer has that state: it either pushes, or says in the log which
+references it left alone.
+
+What the publish decision is, in the script (`build --push`):
+
+```
+GET /v2/<name>/manifests/<tag>       with a token minted from $GITHUB_TOKEN
+200 + Docker-Content-Digest  ->  skip <ref>: already published (digest sha256:…)
+404 MANIFEST_UNKNOWN, 404 NAME_UNKNOWN, other 404
+                             ->  docker push <ref>
+anything else                ->  push <ref>: the registry did not answer (…), publishing anyway
+```
+
+A non-answer never becomes "already published". A publish nobody needed costs a duplicate tag; a publish
+skipped because a probe went bad leaves the default branch with no package, which is the failure nobody
+notices. `--push-always` skips the question entirely; `--dry-run --push` runs the probe and reports the
+plan without building or pushing; `published <service>` prints the same answer as a report, and the
+workflow's last step is that step, so a run that published ends on the registry's own statement about the
+tag it wrote.
+
+**What the registry answers, measured 2026-12-15** from this box, with the credential the cluster Secret
+carries, pushing nothing: `araustin01/mir-registry:mc-smp` → 200 with
+`Docker-Content-Digest: sha256:48d986c0c045…`; a tag that is not there → 404 `MANIFEST_UNKNOWN`; a
+package that was never pushed → 404, and ghcr gives `NAME_UNKNOWN` for `tags/list` but `MANIFEST_UNKNOWN`
+for `manifests/<tag>` — the reason strings are not consistent, which is why the script branches on the
+status, not on the reason. Without a credential the same requests answer 401 and 403, and those read as
+`unknown`, never as absent. The credential in that Secret mints through `Basic oauth:<PAT>`; an earlier
+probe of a different PAT got 401 on that same form, so the script tries three forms and prints which one
+answered — never the value. That line is the reason a silent failure-to-mint cannot hide: if no token
+works, every reference reads `unknown` and everything is pushed, and the log says so.
 
 Three things in it are load-bearing and were not obvious:
 
-- `fetch-depth: 0`. The range has to be reachable to be diffed; a shallow clone answers `base..HEAD` with
-  nothing, which reads as "no image needs rebuilding" rather than as an error.
-- For a PR the base is `github.event.pull_request.base.sha`, not `github.event.before` (a pull_request
-  event has no `before`), which makes the selection the same set of files the PR's Files tab shows.
-- `if: needs.select.outputs.services != '[]'` guards a matrix that Actions would otherwise run with no
-  service. That skip does **not** block a merge: GitHub's own page on protected branches says a required
-  status check is satisfied by a `successful`, `skipped`, or `neutral` status. Verified in the docs on
-  2026-12-15, because "a check that never runs might hang the PR forever" was my assumption, not a fact.
-
-There is deliberately no `paths:` filter: the `select`+`lint` job runs on every PR and every push, so a
-change that renames an image without renaming its directory fails there instead of silently pulling a
-package nobody builds. The workflow carries no naming logic of its own — trigger and matrix.
+- The probe runs before the push, not after, and with the same token the push uses. A check that reads the
+  registry after `docker push` can only confirm what just happened; it cannot decide anything.
+- `if: needs.select.outputs.services != '[]'` is not a path filter — it only stops a matrix over an empty
+  list, i.e. `containers/` holding no service. That skip does **not** block a merge: GitHub's own page on
+  protected branches says a required status check is satisfied by a `successful`, `skipped`, or `neutral`
+  status. Verified in the docs on 2026-12-15, because "a check that never runs might hang the PR forever"
+  was my assumption, not a fact.
+- The workflow still carries no naming logic of its own: trigger and matrix. `scripts/containers.py`
+  derives every image name from its path, and `select` + `lint` run on every PR and every push, so a
+  change that renames an image without renaming its directory fails there instead of silently pulling a
+  package nobody builds.
 
 **Two runs, two different outcomes.** Both are recorded because the first one's evidence is a green step and the
 second one's is a failed push, and neither alone tells you what the path does.
