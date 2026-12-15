@@ -298,12 +298,68 @@ Three traps that each produced a wrong claim on 2026-12-14, recorded so the next
 - **The registry API is not the pull path.** A raw `GET /v2/...` answers `401` unless the request
   carries a registry token of its own, and that token is a different thing from a working pull -
   see , which is deliberately not part of the repository.
-- **Blob GETs redirect.** `curl -I` without `-L` reports no size and `content-type: text/plain`; and the
-  `Accept` header must include the config's media type or a manifest GET returns `unknown` for a real image.
+- **Blob GETs redirect.** `curl -I` without `-L` reports no size and `content-type: text/plain`. And the
+  `Accept` header decides whether a tag exists at all: measured 2026-12-15 against a tag that was published
+  at that moment, accepting `application/vnd.oci.image.index.v1+json` answers 200, accepting only the
+  docker manifest-list type answers 404, accepting only the two single-image types answers 404, and sending
+  no `Accept` header answers 404. The script sends all four, so it reads the tag; a hand-written curl that
+  omits the index type reports a published image as missing. When the two disagree, check the headers
+  before believing the registry is wrong.
 - **The honest pull check is a pod.** A `restart=Never` pod with `imagePullPolicy: Always` in the namespace
   that will run the real workload, and read its status **before** deleting it.
 - **A successful authorisation request is not an authorization test.** It answers for packages that do not
   exist. Always run a control (a name you know is bogus) before reading anything into a `200`.
+
+## Reading a publish that fails: the word `denied` has a source sentence
+The publish failure of 2026-12-15 answered in one word -- `error from registry: denied` -- and the attempts
+at 03:36Z, 09:00Z and its re-run at 09:12Z produced nothing else. Asked of the registry directly, that word
+has a sentence behind it. With a credential that can read the package and cannot write it:
+
+```
+POST /v2/araustin01/<pkg>/blobs/uploads/        # the first write an image push attempts
+-> 403 {"errors":[{"code":"DENIED","message":"permission_denied: The token provided does not
+    match expected scopes."}]}
+```
+
+That is what the docker client prints as `denied`. The two scope questions are separate, and both end in the
+same word: with **no** credential the token endpoint itself refuses the `pull,push` ask (403 at `/token`);
+with a **read-only** credential the token is minted and the **registry** refuses the write. The token
+endpoint does not echo the granted scope, so the registry's 403 body is the signal -- not the scope asked
+for. Every layer in the failed pushes stayed `Waiting`: the refusal arrives before the first byte uploads,
+so it is not about tags, and it is not about the package, because the same credential could read the
+repository (`tags/list` answered, with no tags in it).
+
+`scripts/containers.py probe <service>` asks those three questions separately -- can the credential see the
+repository, may it hold a push scope, will the registry take the first write -- prints the answer to each,
+and **writes nothing**: no tag is created, and an upload session that is never completed leaves no version.
+About five seconds, and it is the first thing to run when a push says `denied`. It is a command, not a
+workflow step: the version that ran inside a run answered once and was removed (commit `e768509` added it,
+the commit after removed it).
+
+What the answer was, from a real Actions run at 09:40:58Z, printed by that step:
+
+```
+credential: from the environment, 377 characters, not printed
+  asked "pull":     basic-oauth answered -> tags/list HTTP 404 NAME_UNKNOWN     (no package existed)
+  asked "pull,push": basic-oauth answered -> POST blobs/uploads/ HTTP 202       (the write was accepted)
+```
+
+So the runner token **is** granted the write, and the top-level `permissions: packages: write` does reach it
+-- even though `GET /repos/araustin01/mir-cluster/actions/permissions/workflow` reports
+`default_workflow_permissions: "read"`. A read of that setting was a plausible cause for two days; the
+five-second probe refuted it. The mechanism of the earlier failures is **not established**: between the
+failing re-run and the run that published, the empty package record was deleted *and* the package's Actions
+access was set for this repository, and nothing in this repository's code changed the push path in between
+(`e768509` only added the diagnostic). The three states cannot be separated from here, so no fix is claimed
+-- only the order of questions.
+
+And what a published thing looks like, so a read-back is not mistaken for a miss: this build pushes an OCI
+image **index** with one element (`linux/amd64`), which is why `Accept` needs the index type above. Both
+tags of the first successful publish, `e7685098f637` and `latest`, read back as
+`sha256:00637c3a9e02ff6407967442119ecd30564324ca19866135677ad38f395659ea`, 253,422,309 bytes. The honest
+pull check is still the pod: a `restart=Never` pod in `minecraft` with the namespace's own image pull
+Secret and the entrypoint overridden (`sh -c 'java -version'`, so nothing starts a server) pulled it in
+19.4 s with an `imageID` digest equal to the run's read-back, and Succeeded. That pod was deleted.
 
 ## Cleaning up a package
 
@@ -326,6 +382,7 @@ carries it (checked 2026-12-14, all four).
 ```bash
 python3 scripts/containers.py list          # what the rule derives today, with the tags it would push
 python3 scripts/containers.py lint          # every image: line, and whether it agrees with the rule
+python3 scripts/containers.py probe <service>   # what the registry will let this credential do, in its own words
 microk8s kubectl -n <ns> get deploy -o jsonpath='{range..items[*]}{.metadata.name}{" "}{.spec.template.spec.containers[*].image}{"\n"}{end}'
 # registry reads: /tmp/reg_probe.py in this session's scratch, or the curl forms in the local note
 ```
