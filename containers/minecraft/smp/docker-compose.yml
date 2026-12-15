@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
   server:
-    image: ghcr.io/araustin01/mir-cluster-minecraft-smp:latest
+    image: ghcr.io/araustin01/minecraft-smp:latest
     build:
       context: .
       dockerfile: Dockerfile

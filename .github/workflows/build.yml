@@ -1,0 +1,147 @@
+name: build
+
+# What this workflow is for, and what it deliberately does not do:
+#
+#   pull_request      → select + lint + build. Nothing is published: a PR proves the image builds
+#                       and that its manifests name a package this repository would produce.
+#   push to master    → the same, plus `docker push`. Publishing happens only here, so every tag in
+#                       the registry corresponds to a commit that actually reached master.
+#   workflow_dispatch → every service under containers/, published.
+#
+# There is deliberately no `paths:` filter: the select job runs on every PR and push, so the naming
+# rule is checked even by a change that builds nothing.
+#
+# The image name is NOT written in this file. scripts/containers.py derives it from the service's
+# directory, and `select` maps the files changed by a PR or a push to the services they belong to.
+# That is why renaming a package needs no change to any trigger.
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# GITHUB_TOKEN is enough: ghcr accepts it for packages in the repository that runs the workflow,
+# which is also what makes the package page show this repository (together with the
+# org.opencontainers.image.source label in the Dockerfile). A personal access token here would be a
+# second credential with the same reach and no benefit — and the account's PAT is the thing that has
+# to stay out of CI.
+permissions:
+  contents: read
+  packages: write
+
+# Two pushes to the same PR branch: keep only the newest. Not cancelled on a push to master, because
+# that run is the one that publishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DEFAULT_BRANCH: master
+
+jobs:
+  select:
+    name: Pick the services this change touches, and check the naming rule
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.matrix.outputs.services }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # the whole history: the diff below has to name the commits the PR or push actually
+          # brought, and a shallow clone cannot answer that — a shallow `base..HEAD` range silently
+          # reports nothing, which would read as "no image needs rebuilding".
+          fetch-depth: 0
+
+      # The names this repository would build, and the tags those builds get. Printed first so a
+      # failing run starts from the rule, not from a build error three minutes later.
+      - name: What this repository would build
+        run: python3 scripts/containers.py list
+
+      # The self-check that keeps the rule from drifting: every `image:` line under definitions/ and
+      # deploy/ has to name a package this rule produces, and no service's own docker-compose.yml
+      # may name something else. A PR that renames an image without renaming its directory fails
+      # here, before anything is built.
+      - name: Check the naming rule against the manifests
+        run: python3 scripts/containers.py lint
+
+      - name: Choose the revision range to diff
+        id: range
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              # exactly the commits the PR brings: base.sha..merge-commit. Both are in a
+              # fetch-depth: 0 clone, so this is the same diff the PR's Files tab shows.
+              echo "base=${{ github.event.pull_request.base.sha }}" >>"$GITHUB_OUTPUT" ;;
+            push)
+              # the range this push moved the branch over. On a force-push it is not an ancestor of
+              # the head, and the script falls back to the head commit alone.
+              echo "base=${{ github.event.before }}" >>"$GITHUB_OUTPUT" ;;
+            *)
+              # a manual run: no range, so `select` answers with every service
+              echo "base=" >>"$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Work out which services changed
+        id: matrix
+        run: |
+          python3 scripts/containers.py select --json \
+            --base "${{ steps.range.outputs.base }}" --head "$GITHUB_SHA" > services.json
+          echo "services=$(cat services.json)" >>"$GITHUB_OUTPUT"
+          cat services.json
+        # An empty list means the build job is skipped. That is not a failed check: a required
+        # status check accepts "successful, skipped, or neutral" (GitHub, About protected branches),
+        # so a change that touches no image cannot block its own merge on a check that never ran.
+
+  build:
+    name: ${{ matrix.service }}
+    needs: select
+    if: needs.select.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.select.outputs.services) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Does this run publish?
+        id: publish
+        # The one place that decides it, so the build step stays identical either way.
+        # A PR never publishes: an unmerged commit must not claim a tag, and `latest` in particular
+        # must never move for a commit that is not on master.
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) on=false ;;
+            workflow_dispatch) on=true ;;
+            push) on=$([ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ] && echo true || echo false) ;;
+            *) on=false ;;
+          esac
+          echo "on=$on" >>"$GITHUB_OUTPUT"
+          echo "publish: $on (event $GITHUB_EVENT_NAME, ref $GITHUB_REF_NAME)"
+
+      - name: Log in to ghcr
+        if: steps.publish.outputs.on == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          # the runner's own token, scoped to this repository by the permissions: block above
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build${{ steps.publish.outputs.on == 'true' && ' and push' || '' }} ${{ matrix.service }}
+        run: |
+          args=(build)
+          if [ "${{ steps.publish.outputs.on }}" = "true" ]; then args+=(--push); fi
+          # the tags come from the script, from the path; --sha/--ref only say which commit this is
+          # and which ref built it, which is the only thing that can decide about `latest`
+          python3 scripts/containers.py "${args[@]}" \
+            --sha "$GITHUB_SHA" --ref "$GITHUB_REF" \
+            "${{ matrix.service }}"
+
+      - name: What the registry has now
+        if: steps.publish.outputs.on == 'true'
+        run: python3 scripts/containers.py list

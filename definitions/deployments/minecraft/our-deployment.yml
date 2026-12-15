@@ -18,7 +18,7 @@ spec:
       hostNetwork: true
       containers:
       - name: minecraft-ours
-        image: ghcr.io/araustin01/mir-cluster-minecraft-smp:latest
+        image: ghcr.io/araustin01/minecraft-smp:latest
         imagePullPolicy: Always
         securityContext:
           privileged: true

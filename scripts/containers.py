@@ -2,17 +2,27 @@
 """Discover the container builds under containers/ and name them from their path.
 
 The naming rule is the whole point of this file, and it is the only place the rule exists.
-Both `.github/workflows/containers.yml` and a human on the box call this script, so the
+Both `.github/workflows/build.yml` and a human on the box call this script, so the
 name a service gets cannot differ between the two paths.
 
   service   = a directory under containers/ that holds a Dockerfile or Containerfile,
               named by its path under containers/ (e.g. "minecraft/smp")
-  package   = <repo-slug>-<service path, '/' -> '-'>            e.g. mir-cluster-minecraft-smp
+  package   = the service path, joined with dashes                e.g. minecraft-smp
   image     = ghcr.io/<account>/<package>:<tag>
   tags      = the build's short commit SHA, always; "latest" additionally when the build is
               from the default branch
   owner     = $IMAGE_OWNER, else parsed from the origin URL
-  repo      = $REPO_SLUG,   else parsed from the origin URL
+  repo      = $REPO_SLUG,   else parsed from the origin URL — used only to recognise the old
+              prefixed form, which `lint` reports; it is not part of any name anymore
+
+No repository prefix. The account already namespaces a package, and a prefix taken from the
+repository's name is a second copy of a fact that changes — this repository was renamed once, and
+`mir-registry` still sits in the registry as evidence of the previous naming. So the service path is
+the whole name. The consequence is stated rather than hidden: package names are account-wide, so two
+repositories of the account must not hold services at the same path. `lint` cannot see the other
+repositories, so that half of the rule stays a convention; what it does check is that every manifest
+names a package this rule produces — including names in the old prefixed shape, because renaming a
+package and forgetting a Deployment is exactly the mistake this change makes easy.
 
 The path is the only source of truth: a per-directory metadata file would be a second copy of
 the same fact, and it is the copy that goes stale. Discovery uses `git ls-files`, so an
@@ -68,7 +78,10 @@ def services():
         if parts[-1] not in BUILD_BASES:
             continue
         name = '/'.join(parts[:-1])
-        package = '-'.join(p for p in [repo, slug(name)] if p)
+        package = slug(name)
+        if not package:
+            sys.exit('%s is not a service: a container file directly under %s/ has no name; put it '
+                     'in a named directory' % (f, CONTAINERS))
         if package in taken:
             sys.exit('naming collision: %s and %s both map to %s' % (taken[package], name, package))
         taken[package] = name
@@ -223,9 +236,14 @@ def cmd_lint(a):
             acc, pkg = mm.groups()
             if pkg in ours:
                 consumed.add(pkg)
-            elif acc == owner and pkg.startswith(repo + '-'):
-                drift.append('%s:%d names %s/%s; no service under %s/ produces it'
-                             % (f, i, acc, pkg, CONTAINERS))
+            elif (acc == owner and repo and pkg.startswith(repo + '-')
+                  and pkg[len(repo) + 1:] in ours):
+                drift.append('%s:%d names ghcr.io/%s/%s, the prefixed form this rule stopped '
+                             'producing on 2026-12-15; the package is ghcr.io/%s/%s'
+                             % (f, i, acc, pkg, owner, pkg[len(repo) + 1:]))
+            elif acc == owner and repo and pkg.startswith(repo + '-'):
+                foreign.append('%s:%d -> ghcr.io/%s/%s (a prefixed name; this repository no longer '
+                               'puts its repository name in package names)' % (f, i, acc, pkg))
             elif acc == owner:
                 foreign.append('%s:%d -> ghcr.io/%s/%s (built elsewhere)' % (f, i, acc, pkg))
 

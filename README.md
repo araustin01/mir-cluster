@@ -8,8 +8,8 @@ DNS-01 solver.
 
 Everything under `definitions/` is applied by hand with `microk8s kubectl`. There is no GitOps controller
 here and no pipeline that touches the cluster: nothing in this repository applies itself. The one piece of
-automation is `.github/workflows/containers.yml`, which builds what changed under `containers/` and pushes it
-to ghcr; it is a build, not a deploy. The live cluster is the authority on
+automation is `.github/workflows/build.yml`: it builds what a pull request changes under `containers/`,
+and only a push to `master` publishes the result to ghcr. It is a build, not a deploy. The live cluster is the authority on
 what runs; this tree is the intent, and where the two disagree the difference is written down in
 `notes/cluster-state.md` rather than fixed silently.
 
@@ -62,7 +62,7 @@ where it is used, and how it was rotated.
 ## Images
 
 One image is built here, from `containers/minecraft/smp/`, and published to ghcr under a name derived from
-the path: `ghcr.io/araustin01/mir-cluster-minecraft-smp`. `scripts/containers.py` is the only place that name
+the path: `ghcr.io/araustin01/minecraft-smp`. `scripts/containers.py` is the only place that name
 is derived - it prints it, the workflow builds it, and `... lint` fails if a manifest and the rule disagree.
 Everything else these manifests pull is public, version-pinned software, or an image built in another
 repository. See `notes/images.md`.
