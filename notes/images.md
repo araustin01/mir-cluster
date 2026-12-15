@@ -92,8 +92,21 @@ There is deliberately no `paths:` filter: the `select`+`lint` job runs on every 
 change that renames an image without renaming its directory fails there instead of silently pulling a
 package nobody builds. The workflow carries no naming logic of its own — trigger, credentials, matrix.
 
-**It has run.** A `push` of commit `c07b0d1` built and published `araustin01/mir-cluster-minecraft-smp`
-(the name in force at the time) at `2026-12-15T02:05:26Z`, tagged `latest` and `c07b0d1a05f0`. Read from
+**The build ran; what it published is already gone.** A `push` of commit `c07b0d1` built and published
+`araustin01/mir-cluster-minecraft-smp` (the name then in force) at `2026-12-15T02:05:26Z`, tagged `latest` and
+`c07b0d1a05f0`. The Actions API still shows that run — `completed / success`, and inside job `build (minecraft/smp)`
+the steps `log in to ghcr` and `build and push` each `completed success`. That is the limit of what the run can be
+evidenced with: downloading job **logs** returns `403 Must have admin rights to Repository` on this credential, and
+GitHub's API does not report package deletions.
+**That package is gone.** Re-read at 02:48 UTC the same morning — about 40 minutes after the push, twice in a row, by
+two independent methods: `GET /v2/araustin01/<name>/tags/list` answers `404 / NAME_UNKNOWN` for
+`mir-cluster-minecraft-smp` and for `minecraft-smp`, while the control `araustin01/mir-registry` answers `200` with
+its tag list; and GitHub's package list for the account names only `toxic-git-agent`, `alexraustin-com`,
+`mir-registry`, `smplive-bot`. Something deleted the intermediate package between the build and that reading. The
+operator was doing package housekeeping the same evening, which is the obvious explanation and stays an
+**inference** — nothing here can name who deleted it, and the point of writing it down is that the acceptance check
+below has to be run again, not assumed.
+When the package did exist it was read in full —
 the registry with the cluster's own pull credential: the tag's manifest is an OCI **index** with two
 children — an `linux/amd64` image and a `attestation-manifest` (buildx's provenance) — and the image config
 carries `org.opencontainers.image.source=https://github.com/araustin01/mir-cluster`, which is what links a
@@ -142,7 +155,7 @@ pulls with a per-namespace `dockerconfigjson` rather than anonymously.
 | Package | Tags | Last push | Owning repository, per GitHub |
 | --- | --- | --- | --- |
 | `mir-registry` | `mc-smp` **only** | 2025-12-27 | not linked — **legacy**, see the migration below |
-| `mir-cluster-minecraft-smp` | `latest`, `c07b0d1a05f0` | 2026-12-15 02:05 UTC (read from the tag list and the image config's `created`) | linked by the image's own `org.opencontainers.image.source` label; the API could not confirm it (`401` above). **Nothing names it any more** — see the migration below |
+| `mir-cluster-minecraft-smp` | **deleted** — `NAME_UNKNOWN` at 2026-12-15 02:48 UTC; it carried `latest`, `c07b0d1a05f0` when read at 02:05 UTC, ~40 min earlier | built by this repository's workflow at 2026-12-15 02:05 UTC (then: tag list + image config `created`; now: Actions run 49443739334, steps `build and push` success) | the image's own `org.opencontainers.image.source` label named the repository while it existed; GitHub's API could not confirm the link (`401` above) |
 | `smplive-bot` | `latest` | 2025-01-06 (image built 2025-01-05) | not linked |
 | `alexraustin-com` | `app-latest` | 2024-06-14 | `araustin01/alexraustin-com` |
 | `toxic-git-agent` | `latest` | 2024-03-23 | not linked — **no manifest in this repo names it** |
@@ -161,9 +174,11 @@ unrelated pieces of software shared a package, so package-level settings — vis
 "which repository is this from" — were wrong for each of them individually, and the name predated this
 repository's rename.
 
-Step one was the prefix (`mir-cluster-minecraft-smp`), step two removed it again on 2026-12-15. The
-intermediate name therefore exists in the registry — it was built once, at 02:05 UTC on 2026-12-15, from a
-commit that is on master — and is named by nothing. That is a thing to delete, not a thing to migrate:
+Step one was the prefix (`mir-cluster-minecraft-smp`), step two removed it again on 2026-12-15. That
+intermediate name was built once, at 02:05 UTC on 2026-12-15, from a commit that is on master, and it has **already
+been deleted from the registry** (`NAME_UNKNOWN` at 02:48 UTC, against a control that answers normally) — the deletion
+half of the migration happened by itself. Nothing names it, there is nothing to migrate, and what is left is only the
+confirmation that nothing depended on it:
 nothing in the cluster is affected by deleting it, because the `minecraft` namespace has **no Deployment and
 no Pod** (measured: `kubectl get deploy,svc,pods -n minecraft` returns only a 360-day-old `plus-service`
 LoadBalancer with no pods behind it). Neither of the old packages is being pulled by anything today. The three Minecraft Deployments and that directory's compose file name
@@ -183,13 +198,19 @@ revision of this note said `IfNotPresent`, which was wrong), so a re-applied pod
 `ghcr.io/araustin01/mir-registry` is left in place: it is private, it holds the only copy of the December
 2025 build, and nothing in this repository names it any more — deleting it is the operator's call and needs
 no cluster change. Whether the cluster's pull credential can pull `minecraft-smp` is **still** not knowable from the API: the
-first build of that package has not happened yet. What has changed since 2026-12-14 is the value of the
-token-mint test. Then, the package did not exist, so a mint for it and a mint for `zzz-bogus-control` both
-answered `200` and the test discriminated nothing. Now that a package exists: a mint for
-`repository:araustin01/mir-cluster-minecraft-smp:pull` answers `200` and one for
-`repository:araustin01/minecraft-smp:pull` answers `403`. So a `200` from a mint now means something — it
-means the package exists and the credential may read it — and the 2026-12-14 control measured nothing,
-which is why the sentence above it should not be trusted as a permission test. The only real test of the
+first build of that package has not happened, and nothing has been published under that name at any time.
+The consequence is concrete rather than theoretical: all three Minecraft manifests and that directory's compose file
+name `minecraft-smp:latest`, so **applying them today would fail to pull** — `ImagePullBackOff` on three Deployments
+that have never run on this cluster. Nothing is broken by that, because nothing is running; it is the reason the
+publish comes before the apply, and the reason `select` must answer this service for the commit that changed the names
+(it does — measured, `["minecraft/smp"]`).
+What the token-mint test is worth changed twice in one day. On 2026-12-14 morning the package did not exist, so a mint
+for it and a mint for `zzz-bogus-control` both answered `200` and the test discriminated nothing. Later the same day,
+with the package built: `mir-cluster-minecraft-smp:pull` answered `200` and `minecraft-smp:pull` answered `403`, which
+looked like a working discriminator. Re-read now it answers **`200` for everything** — the deleted package, the never
+built one, the bogus control, and a name with a typo in it. So it is not a test, and the earlier reading of it should
+not be kept as one. What did discriminate, both times, is `GET /v2/araustin01/<name>/tags/list` run with a control
+whose existence is independently known: `NAME_UNKNOWN` versus a real tag list. The only real test of the
 credential is a pull after the push: a `restart=Never` pod on the node, status read before the pod is
 deleted.
 
