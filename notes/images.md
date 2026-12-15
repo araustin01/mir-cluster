@@ -404,12 +404,29 @@ Secret and the entrypoint overridden (`sh -c 'java -version'`, so nothing starts
 
 ## Cleaning up a package
 
-The registry API takes a deletion only in this order — tags first, then the package:
+The v2 registry API does not delete from a container package here. Measured 2026-12-15 against the old
+`mir-registry`, with the credential the cluster Secret carries — nothing was deleted, that is the point:
 
-Ask the registry for the tag digests (`GET /v2/araustin01/PKG/tags/list`), then `DELETE
-/v2/araustin01/PKG/tags/<tag>`, then `DELETE /v2/araustin01/PKG`. The worked request forms,
-including how the registry call is authorised, are in `local/CREDENTIALS.md` (not in this
-repository).
+```
+DELETE /v2/araustin01/mir-registry/tags/mc-smp                  -> 405 {"code":"UNSUPPORTED"}
+DELETE /v2/araustin01/mir-registry/manifests/<digest>           -> 405 {"code":"UNSUPPORTED"}
+GET    api.github.com/user/packages/container/mir-registry      -> 200   (it can see the package)
+DELETE api.github.com/user/packages/container/mir-registry      -> 403   (no packages write on it)
+```
+
+So a `read:packages` pull credential can read a package and delete nothing. The route that works is the
+REST one with a token that can **write** packages: list the versions
+(`GET /user/packages/container/<pkg>/versions`), `DELETE …/versions/<id>` for each, then
+`DELETE /user/packages/container/<pkg>`; or the package page in the web UI. A workstation `gh` is not
+automatically an answer either — its token was refused with "You need at least read:packages scope".
+The earlier text here claimed the v2 API takes a deletion in tags-then-package order; that is the rule
+for **versioned** packages, not container ones. The exact forms, and which credential each was tried
+with, are recorded in `local/CREDENTIALS.md` (not in this repository).
+
+`araustin01/mir-registry` (the old `mc-smp` home: one tag, `sha256:48d986c0c045…`) is still there for
+that reason and nothing else — it has been asked for, no manifest or workflow in this tree names it, and
+no credential reachable from this box can remove it. Nothing waits on it: `minecraft-smp` publishes on its
+own and is what the deployment manifests name.
 
 For packages that already exist, GitHub's package page also has a "Connect repository" action, which links a
 user-scoped package to a repository without a rebuild. For future pushes, the `org.opencontainers.image.source`
