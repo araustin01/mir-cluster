@@ -79,8 +79,8 @@ or without `--push`.
 
 A push that changes nothing under `containers/` publishes nothing, and that is the ordinary case: `select`
 answers `[]`, so the build job is skipped and no image is built either. On 2026-12-15 two pushes of
-documentation (`938a0f1`, `f526716`) looked like a publish that had been switched off — Actions reported
-the select job `success` and the build job `skipped`, and the skipped job is even titled `matrix.service`,
+documentation (`938a0f1`, `f526716`) looked like a publish that had been switched off — Actions reported the
+select job `success` and the build job `skipped`, and the skipped job is even titled `matrix.service`,
 because an unevaluated matrix never fills in a job name. Nothing had been built, so there was nothing to
 publish. The run page now states the count and the decision in a step summary, so this is not re-inferred
 from a greyed-out job.
@@ -166,24 +166,37 @@ is where they still read.
 
 ## The packages under the account, as the registry reports them
 
-The table below was read on 2026-12-15 through GitHub's package listing together with the registry's own tag list
-(`GET /v2/<pkg>/tags/list`). Two things came out of that pair of reads. Listing and tag state are **different**
-reads: the listing showed `minecraft-smp` while the registry said it had no tags. And package visibility is not
-uniform: the one this repository built is public, every other is private.
+The table was read on 2026-12-15 through GitHub's package listing together with the registry's own tag list
+(`GET /v2/<pkg>/tags/list`), and re-read at 08:45 UTC; where the two readings differ, the row carries both.
+Two things came out of that pair of reads. Listing and tag state are **different** reads: the 05:00 listing
+showed `minecraft-smp` while the registry said it had no tags. And package visibility is not uniform: the one
+this repository built is public, every other is private.
 
 | Package | Tags | Created / last push | Visibility · owning repository, per GitHub |
 | --- | --- | --- | --- |
-| `minecraft-smp` | **none** — `tags/list` answers `200` with `tags: null`; `HEAD manifests/8be3bba1d150` and `HEAD manifests/latest` are both `404` | created 2026-12-15T03:37:03Z (the failed run) | **public** · `araustin01/mir-cluster` — the link was made by the image's `org.opencontainers.image.source` label |
+| `minecraft-smp` | **gone at 08:45 UTC** — `tags/list` answers `404 NAME_UNKNOWN` and the name is absent from `GET /users/araustin01/packages`. At 05:00 the same read answered `200` with `tags: null`, while `HEAD manifests/8be3bba1d150` and `HEAD manifests/latest` were `404` | the empty package was created 2026-12-15T03:37:03Z by the failed run; GitHub reports no deletion, so who removed it is unknown | while it existed it was **public** · `araustin01/mir-cluster`, linked by the image's `org.opencontainers.image.source` label |
 | `mir-registry` | `mc-smp` **only** | 2025-12-27 | private · not linked — **legacy**, see the migration below |
 | `mir-cluster-minecraft-smp` | **gone** — `NAME_UNKNOWN` at 2026-12-15 02:48 UTC and again at 05:00; it carried `latest`, `c07b0d1a05f0` when read at 02:05 UTC | built by this repository's workflow at 2026-12-15 02:05 UTC (Actions run 49443739334, steps `build and push` success) | it was linked by the same label while it existed; the API could not confirm that at the time (`401`, see above) |
 | `smplive-bot` | `latest` | 2025-01-06 (image built 2025-01-05) | private · not linked |
 | `alexraustin-com` | `app-latest` | 2024-06-14 | private · `araustin01/alexraustin-com` |
 | `toxic-git-agent` | `latest` | 2024-03-23 | private · not linked — **no manifest in this repo names it** |
 
+The 08:45 re-read is the one that needed a control, and the control is what makes its `404`s mean anything.
+Probed with the cluster's own pull credential (read out of the live `ghcr-secret`, never printed), the same
+request shape answers `200 ["mc-smp"]` for `araustin01/mir-registry` and `200 ["latest"]` for
+`araustin01/smplive-bot`; the two Minecraft names answer `404 NAME_UNKNOWN`. A blind check was also worth
+finding: `/v2/repos/<name>/tags/list` returned `404` for **every** name probed — including `mir-registry` and
+`smplive-bot`, which the plain `/v2/<name>/tags/list` answers `200` for. I did not try the `repos/` form on a
+repo-linked package, so treat that as "this shape cannot be used against these packages", not as a rule about
+linked names. The package listing at the same moment returned four packages — `toxic-git-agent`,
+`mir-registry`, `smplive-bot` with `repository: null`, and `alexraustin-com` linked to `araustin01/alexraustin-com`
+— which is the unconnected-namespace state the `denied` section above points at, still present.
+
 The standalone `araustin01/mc-smp` package named in a 2026-12-14 reading of this page is **no longer in the
 registry** (`404 NAME_UNKNOWN` on 2026-12-15, and absent from the package list). The December 2025 Minecraft build
-survives only as the tag `mc-smp` inside the `mir-registry` package. Re-read this table before any deletion: it has
-moved twice in a day, and nothing here says who moved it.
+survives only as the tag `mc-smp` inside the `mir-registry` package. Re-read this table before any deletion: it
+changed state three times on 2026-12-15 — `mir-cluster-minecraft-smp` removed, `minecraft-smp` created empty by
+the failed run, and that empty package removed as well — and nothing here says who did any of it.
 
 The name it would have had is `ghcr.io/araustin01/mir-registry:dev-snapshot`, set by that directory's
 `docker-compose.yml`. `dev-snapshot` was never a package or a tag at the registry: it existed only as a build directory
