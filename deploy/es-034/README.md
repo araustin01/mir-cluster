@@ -52,25 +52,24 @@ deferred (D33), each with the condition that would reopen it in PLAN §6.1.8.
 ## The image path: confirmed, and not this ticket's problem
 
 How images get here today (the operator's description, 2026-12-09, plus what was measured in the
-namespaces): they are **built on the server with docker and `docker push`ed to `ghcr.io/…`**, and every
-namespace with private images carries a `kubernetes.io/dockerconfigjson` Secret named **`ghcr-secret`**
-(`auths` key `ghcr.io`) that the Deployments reference — measured in `web-services`, `discord-bots`, and
-`minecraft`; `alice` has none because its images are public.
+namespaces): they are **built on the server with docker and `docker push`ed to `ghcr.io/…`**. Every
+namespace that pulls private images already carries the pull Secret its Deployments reference; what those
+are called and what each can read is not documented in this repository.
 
 This ticket creates no pull Secret, because everything it runs (`postgres:17-alpine`, `busybox:1.36`) is
 public. When M1 needs one, copy the shape the other namespaces already use.
 
 **Whether the gateway's own images are built on the host or in CI is open, and tracked as F17
 (`PLAN` §6.1.9)** — the box pushes from the host, `ADR-0004` prefers CI-built images. Also measured for that
-question: this account cannot use the host path as it stands (not in the `docker` group, no registry
-credentials). It is answered before `ES-002` builds anything, not here.
+question: this account cannot use the host path as it stands (not in the `docker` group, and the host's docker
+configuration is not readable by a normal user). It is answered before `ES-002` builds anything, not here.
 
 ## The Secret shapes, stated here rather than committed
 
-`docs/SECRETS.md` is the rule: no tracked manifest in this repository declares `kind: Secret`
-(`git ls-files '*.yml' '*.yaml' | xargs grep -l "kind: *Secret"` prints nothing). ES-034 keeps to that:
-the bundle below creates no Secret manifest, and the values are made by command. The shape those
-commands produce, recorded here so M1 has a name to read from and no key ever has a home in git:
+No tracked manifest in this repository declares `kind: Secret` (`git ls-files '*.yml' '*.yaml' | xargs grep -l
+"kind: *Secret"` prints nothing); ES-034 keeps to that: the bundle below creates no Secret manifest, and the
+values are made by command. The shape those commands produce is recorded here so M1 has a name to read
+from and no key ever has a home in git:
 
 ```yaml
 # ES-034 (M0) — Secret scaffolding. Empty on purpose: it fixes the names and the mount points so the
@@ -88,13 +87,13 @@ data: {}
 # Keys when they are filled (provider names are the profile names in ADR-0001 §2.4):
 #   OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY  — free-tier only to start (D32).
 #
-# Image pulls: existing namespaces each carry a `ghcr-secret` dockerconfigjson for private ghcr
-# images. Nothing in M0 needs one — postgres:17-alpine and busybox are public — so it is not created
-# here. It appears with the first private image (M1), following the same pattern.
+# Image pulls: nothing in M0 pulls a private image (postgres:17-alpine and busybox are public), so no
+# pull Secret is created here. The first private image (M1) will need one, following the pattern the
+# namespaces that already run private images use.
 ```
 
 Filled in by `microk8s kubectl -n estuary create secret generic client-keys --from-literal=...`
 (`--dry-run=server -o yaml | kubectl apply -f -`), never by editing a file. Keys when they are filled:
 `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` - provider names are the profile names in
 `estuary` ADR-0001 §2.4, free-tier only to start (D32). `postgres-app` is created the same way by §"Before
-applying" above. Nothing in M0 needs a `ghcr-secret`: `postgres:17-alpine` and `busybox:1.36` are public.
+applying" above. Nothing in M0 pulls a private image: `postgres:17-alpine` and `busybox:1.36` are public.

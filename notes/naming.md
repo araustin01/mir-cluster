@@ -17,9 +17,10 @@ git remote set-url origin git@github.com:araustin01/mir-cluster.git   # then: gi
 **The container images keep the old name, and that is not drift.** They live in the ghcr *package*
 `ghcr.io/araustin01/mir-registry`, which is a registry path rather than a repository: renaming a
 repository does not rename a package, and the manifests and compose files name it. No package called
-`mir-cluster` exists - with the pull credential, `GET /user/packages?package_type=container` returns
-exactly four container packages for the account (`toxic-git-agent`, `alexraustin-com`, `mir-registry`,
-`smplive-bot`), measured before and after the rename on 2026-12-14.
+`mir-cluster` exists - GitHub's package listing for the account returns exactly four container
+packages (`toxic-git-agent`, `alexraustin-com`, `mir-registry`, `smplive-bot`), measured before and
+after the rename on 2026-12-14. (That listing, and what each entry does and does not tell you, is
+in the local note.)
 
 So: `mir-registry` inside an `image:` line is the package; `mir-cluster` in a URL is this repository.
 
@@ -30,8 +31,9 @@ each correct where it is used: **`mir-cluster`** is the repository, **`mir-regis
 **`MIR-0`** is what `estuary`'s docs call this machine, and **`/shared/kubernetes`** is a directory whose
 name describes the software rather than the project. Renaming the directory is deferred deliberately: it is
 cheap but not free, and no measurement says it is needed yet. The cost, counted rather than imagined -
-`grep -rn "/shared/kubernetes" --exclude-dir=.git` returns **1** hit here (a `sudo chown` note in
-`docs/SECRETS.md`) and **2** in `estuary` (`docs/LABELS.md`, `docs/decisions/ADR-0008-*`); under
+`grep -rn "/shared/kubernetes" --exclude-dir=.git` returns **2** hits in the working tree, both in
+`local/CREDENTIALS.md`, which is not part of the repository (measured 2026-12-15; the tracked tree has **0**
+outside this note) and **2** in `estuary` (`docs/LABELS.md`, `docs/decisions/ADR-0008-*`, measured 2026-12-14); under
 `definitions/` and `containers/` it returns **0**, so no manifest, script, or systemd unit depends on the
 path. If it ever costs a real mistake, the move is `mv /shared/kubernetes /shared/cluster` plus those three
 text edits. Do that before another machine's checkout joins the same history, so the change appears once.

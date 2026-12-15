@@ -29,16 +29,16 @@ definitions/
   pools/          MetalLB IPAddressPool and L2Advertisement
   cert-manager/   ClusterIssuer, Certificate, Ingress
   configs/        ConfigMaps and env files - **gitignored**
-  secrets/        Secret manifests - **gitignored**, see docs/SECRETS.md
+  secrets/        Secret manifests - **gitignored**, not described in this repository
 containers/       docker builds that run on this host; not cluster objects
 deploy/           per-ticket manifest bundles, applied by hand in filename order, each with its runbook
-docs/             operational documentation (SECRETS.md)
+local/            operator notes kept out of the repository on purpose (gitignored)
 notes/            internal working notes - measured state, naming, workflow traps
 ```
 
-`git ls-files` is the authority on what is tracked. `definitions/configs/` and `definitions/secrets/`
-are gitignored by design, so a `git grep` there returning nothing is the rule working, not a file
-missing.
+`git ls-files` is the authority on what is tracked. `definitions/configs/`, `definitions/secrets/`,
+and `local/` are gitignored by design, so a `git grep` there returning nothing is the rule working,
+not a file missing.
 
 ## Making a change
 
@@ -50,14 +50,7 @@ microk8s kubectl -n <ns> get <kind> <name> -o yaml                       # verif
 ```
 
 The rule that shapes the whole repository: `apply` rewrites **every** object a file declares, not only
-what changed. That is why no credential lives in a tracked manifest.
-
-## Credentials
-
-Secrets are created on the cluster; their manifests sit in the gitignored `definitions/secrets/`. No
-tracked manifest declares `kind: Secret` - check it: `git ls-files '*.yml' '*.yaml' | xargs grep -l
-"kind: *Secret"` prints nothing. `docs/SECRETS.md` is the authority on what each credential is for,
-where it is used, and how it was rotated.
+what changed.
 
 ## Images
 
@@ -69,7 +62,6 @@ repository. See `notes/images.md`.
 
 ## Further reading
 
-- `docs/SECRETS.md` - the credential inventory and the rotation procedure.
 - `notes/` - internal notes, written against this box: what is actually running and what has drifted
   (`cluster-state.md`), how a change is made and what bites (`workflow.md`), how the registry and its
   packages behave (`images.md`), and why four similar names mean four different things (`naming.md`).

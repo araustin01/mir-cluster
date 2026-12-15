@@ -20,11 +20,9 @@
 # costs only what it writes, and the host has 966 GB free (measured 2026-12-08) — while the class
 # cannot expand an existing volume, so a tight guess here is a rebuild later. Phase 1's ledger is
 # rows of a few hundred bytes each; 20 Gi is generous by orders of magnitude, which is the point.
-# There is deliberately no Secret manifest in this file. Two reasons, both stated elsewhere and
-# repeated here because the order matters: this repository tracks no Secret manifests (docs/SECRETS.md -
-# `git ls-files '*.yml' | xargs grep -l "kind: *Secret"` prints nothing), and the password is generated
-# at apply time rather than reviewed. The Deployment below reads it by name, so the Secret must exist
-# before this file is applied; README.md §"Before applying" gives the one command that creates it.
+# There is deliberately no Secret manifest in this file: the password is generated at apply time rather than
+# reviewed, so nothing here is a value to review. The Deployment below reads it by name, so the Secret must
+# exist before this file is applied; README.md §"Before applying" gives the one command that creates it.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

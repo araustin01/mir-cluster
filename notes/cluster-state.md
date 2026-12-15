@@ -23,7 +23,8 @@ Add-ons enabled: `cert-manager dashboard dns ha-cluster helm3 hostpath-storage m
 TLS, measured 2026-12-14: one `Certificate` is live - `kube-system/kubernetes-dashboard-certs`
 (CN `k8s.alexraustin.com`), issued by the ClusterIssuer `letsencrypt-prod` through a Cloudflare DNS-01
 solver, valid **2026-10-30 → 2027-01-28**, so cert-manager attempts renewal near **2026-12-29**. That
-renewal reads `cloudflare-api-token-secret`, so that token is a live dependency, not a dormant one.
+renewal reads a Secret in the `cert-manager` namespace that no tracked manifest declares, so a
+rotation or deletion there stops renewal; the certificate itself is unaffected until then.
 This repository declares the same Certificate in `definitions/cert-manager/dashboard-certificate.yml`.
 
 ## Declared here, not applied

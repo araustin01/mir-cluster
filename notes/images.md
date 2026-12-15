@@ -90,21 +90,21 @@ Three things in it are load-bearing and were not obvious:
 
 There is deliberately no `paths:` filter: the `select`+`lint` job runs on every PR and every push, so a
 change that renames an image without renaming its directory fails there instead of silently pulling a
-package nobody builds. The workflow carries no naming logic of its own — trigger, credentials, matrix.
+package nobody builds. The workflow carries no naming logic of its own — trigger and matrix.
 
 **Two runs, two different outcomes.** Both are recorded because the first one's evidence is a green step and the
 second one's is a failed push, and neither alone tells you what the path does.
 
 *Run 1 — `push` of `c07b0d1`, Actions `49443739334`, `completed / success`.* Under the name then in force it
 published `araustin01/mir-cluster-minecraft-smp` at `2026-12-15T02:05:26Z`, tagged `latest` and `c07b0d1a05f0`. While
-it existed the package was read in full through the registry with the cluster's own pull credential: the tag's
+it existed the package was read in full through the registry API: the tag's
 manifest is an OCI **index** with two children — a `linux/amd64` image and a `attestation-manifest` (buildx's
 provenance) — and the image config carries
 `org.opencontainers.image.source=https://github.com/araustin01/mir-cluster`. That answers the question this page used
 to leave open: the repository link is made by the Dockerfile's `LABEL`, and it is present in a build made by this
 workflow. **That name is no longer in the registry** — `NAME_UNKNOWN` at 02:48 UTC and again at 05:00. Nothing here
 can say what removed it: GitHub reports no package deletions, and job **logs** return `403 Must have admin rights to
-Repository` on this credential. That the operator was doing package housekeeping is the obvious explanation and stays
+Repository` on this account. That the operator was doing package housekeeping is the obvious explanation and stays
 an **inference**.
 
 *Run 2 — `push` of `8be3bba` (the amended naming rule), Actions `49456354380`, `completed / failure`.* Its push step
@@ -115,16 +115,17 @@ answers **HTTP 200 with `tags: null`**, which is a different state from the `404
 returns: the repository exists and holds no tags. `HEAD manifests/8be3bba1d150` and `HEAD manifests/latest` are both
 `404`.
 
-What the `denied` is **not**, each ruled out: the credential class (the `docker/login-action` step used the same
-`GITHUB_TOKEN` and reported success, so it authenticated); the `permissions:` block (`contents: read` +
-`packages: write`, the pair GitHub's own container-registry example uses); a missing source label (the Dockerfile
-carries it as its last instruction, and the package's owning-repository field shows the link was made). What is left
-is the case the GitHub docs describe — a token may be refused where "you have previously pushed a package to the same
-namespace, but have not connected the package to the repository" — and this namespace does hold unconnected packages
-(`mir-registry`, `toxic-git-agent`, `smplive-bot` all report no owning repository). The target package **is** linked
-now, so the testable prediction is that a retry of that run pushes. It cannot be started from here: `POST
-…/workflows/build.yml/dispatches` answers `403 Must have admin rights to Repository`, and a local `docker push` with
-the operator's own token would not exercise a runner token — only another Actions run tests it.
+What the `denied` is **not**, each ruled out: the login step (it used the runner's own token and reported
+success, so it authenticated); the `permissions:` block (`contents: read` + `packages: write`, the pair
+GitHub's own container-registry example uses, and it is set at workflow level so the build job inherits it); a
+missing source label (the Dockerfile carries it as its last instruction, and the package's owning-repository
+field shows the link was made). What is left is the case the GitHub docs describe - a runner may be refused
+where "you have previously pushed a package to the same namespace, but have not connected the package to the
+repository" - and this namespace does hold unconnected packages (`mir-registry`, `toxic-git-agent`,
+`smplive-bot` all report no owning repository). The target package **is** linked now, so the testable
+prediction is that a retry of that run pushes. It cannot be started from here: `POST
+…/workflows/build.yml/dispatches` answers `403 Must have admin rights to Repository`, and a push made from a
+workstation would not exercise the runner's own token - only another Actions run tests it.
 
 ## Why a Dockerfile stays (and the "just use compose" idea was rejected)
 
@@ -157,15 +158,10 @@ is where they still read.
 
 ## The packages under the account, as the registry reports them
 
-The table below was read on 2026-12-15 with the current pull/`read:packages` credential, by `GET
-/user/packages?package_type=container` together with `GET /v2/<pkg>/tags/list`.
-**It was re-read on 2026-12-15** with the rotated token, which does have `read:packages`: `GET
-/user/packages?package_type=container` answers `200` and names five packages, and that response is what gives each
-one's visibility and owning repository. (With the *previous* credential the same call answered `401` — so a 401 here
-names the credential's scope, not an absent package.) Note what the listing does **not** tell you: it showed the
-package `minecraft-smp` while the registry said it had no tags. Listing and tag state are different reads.
-**Not every package is private**: the one this repository built is public, and public packages pull anonymously.
-Every other package listed is private, which is why the namespaces that use them carry a `dockerconfigjson`.
+The table below was read on 2026-12-15 through GitHub's package listing together with the registry's own tag list
+(`GET /v2/<pkg>/tags/list`). Two things came out of that pair of reads. Listing and tag state are **different**
+reads: the listing showed `minecraft-smp` while the registry said it had no tags. And package visibility is not
+uniform: the one this repository built is public, every other is private.
 
 | Package | Tags | Created / last push | Visibility · owning repository, per GitHub |
 | --- | --- | --- | --- |
@@ -218,59 +214,47 @@ revision of this note said `IfNotPresent`, which was wrong), so a re-applied pod
 
 `ghcr.io/araustin01/mir-registry` is left in place: it is private, it holds the only copy of the December
 2025 build, and nothing in this repository names it any more — deleting it is the operator's call and needs
-no cluster change. Whether the cluster's pull credential can pull `minecraft-smp` is still not proven, and the reason changed: **the
+no cluster change. Whether `minecraft-smp` can be pulled at all is still not proven, and the reason changed: **the
 first build under this name has happened and its push was refused** (see the two-run record above), so the package
-exists with no tags to pull. What *is* now known is that the package is **public** (`visibility=public`, read from
-GitHub's package API with a `read:packages` token on 2026-12-15), and a public package is pullable anonymously —
-which is why the three Minecraft manifests carry no `imagePullSecrets` and do not need one while it stays public. If
-it is ever made private, the namespace needs the `dockerconfigjson` the other namespaces already have. The
+exists with no tags to pull. Its visibility is **public** (`visibility=public`, read from GitHub's package listing
+on 2026-12-15); every other package in the account is private, and how that changes what a namespace has to carry
+is in the local note.
 consequence of the missing tag is concrete: all three Minecraft manifests and that directory's compose file name
 `minecraft-smp:latest`, and `HEAD manifests/latest` answers `404`, so **applying them today would fail to pull** —
 `ImagePullBackOff` on three Deployments that have never run on this cluster. Nothing is broken by that, because
 nothing is running; it is the reason the publish comes before the apply, and the reason `select` must answer this
 service for the commit that changed the names (it does — measured, `["minecraft/smp"]`).
-What the token-mint test is worth changed twice in one day. On 2026-12-14 morning the package did not exist, so a mint
-for it and a mint for `zzz-bogus-control` both answered `200` and the test discriminated nothing. Later the same day,
-with the package built: `mir-cluster-minecraft-smp:pull` answered `200` and `minecraft-smp:pull` answered `403`, which
-looked like a working discriminator. Re-read now it answers **`200` for everything** — the deleted package, the never
-built one, the bogus control, and a name with a typo in it. So it is not a test, and the earlier reading of it should
-not be kept as one. What did discriminate, both times, is `GET /v2/araustin01/<name>/tags/list` run with a control
-whose existence is independently known: `NAME_UNKNOWN` versus a real tag list. The only real test of the
-credential is a pull after the push: a `restart=Never` pod on the node, status read before the pod is
-deleted.
+What does discriminate, every time, is `GET /v2/araustin01/<name>/tags/list` run with a control whose
+existence is independently known: `NAME_UNKNOWN` versus a real tag list. The authorisation-request read that
+looked like a discriminator on 2026-12-14 is recorded, with its three contradictory readings, in the local note.
 
 ## How the registry behaves here, and the checks that lie
 
 All of the account's container packages are **user-scoped**, and GitHub's own docs say a package scoped to a
-personal account "is not linked to a repository by default" — so they are listed only at
-`https://github.com/users/araustin01/packages`, never under `mir-cluster`, and a `gh api
-user/packages?package_type=container` with a credential lacking `read:packages` answers `403`. They are still
-reachable from the node, because pulling does not need the REST API: with the pull credential,
-`GET https://ghcr.io/token?scope=repository:araustin01/<pkg>:pull` then
-`GET /v2/araustin01/<pkg>/tags/list` answers.
+personal account "is not linked to a repository by default" - so they are listed only at
+`https://github.com/users/araustin01/packages`, never under `mir-cluster`. The registry's own API answers for
+any package you can name: `GET /v2/araustin01/<pkg>/tags/list`.
 
 Three traps that each produced a wrong claim on 2026-12-14, recorded so the next reader does not repeat them:
 
-- **The registry API is not the pull path.** A raw `GET /v2/...` needs a Bearer token minted at the realm in
-  `WWW-Authenticate`, and starts answering `401` for a credential that is pulling fine.
+- **The registry API is not the pull path.** A raw `GET /v2/...` answers `401` unless the request
+  carries a registry token of its own, and that token is a different thing from a working pull -
+  see , which is deliberately not part of the repository.
 - **Blob GETs redirect.** `curl -I` without `-L` reports no size and `content-type: text/plain`; and the
   `Accept` header must include the config's media type or a manifest GET returns `unknown` for a real image.
-- **The honest pull check is a pod.** A `restart=Never` pod with `imagePullPolicy: Always` that names the
-  Secret from the namespace that will run the real workload, and read its status **before** deleting it.
-- **A token mint is not an authorization test.** `GET /token?scope=repository:<x>:pull` returns `200` for a
-  package that does not exist and for a `push` scope it cannot satisfy. Always run the control (a name you
-  know is bogus) before reading anything into a successful mint.
+- **The honest pull check is a pod.** A `restart=Never` pod with `imagePullPolicy: Always` in the namespace
+  that will run the real workload, and read its status **before** deleting it.
+- **A successful authorisation request is not an authorization test.** It answers for packages that do not
+  exist. Always run a control (a name you know is bogus) before reading anything into a `200`.
 
 ## Cleaning up a package
 
 The registry API takes a deletion only in this order — tags first, then the package:
 
-```bash
-# tag digests
-curl -sL -H "Authorization: Bearer $(python3 -c 'import json,urllib.request,base64;print(json.load(urllib.request.urlopen("https://ghcr.io/token?scope=repository:araustin01/PKG:pull",headers={"Authorization":"Basic "+base64.b64encode(open("/dev/stdin").read().encode()).decode()}))["token"])')" \
-     "https://ghcr.io/v2/araustin01/PKG/tags/list"
-# then DELETE /v2/araustin01/PKG/tags/<tag>, then DELETE /v2/araustin01/PKG
-```
+Ask the registry for the tag digests (`GET /v2/araustin01/PKG/tags/list`), then `DELETE
+/v2/araustin01/PKG/tags/<tag>`, then `DELETE /v2/araustin01/PKG`. The worked request forms,
+including how the registry call is authorised, are in `local/CREDENTIALS.md` (not in this
+repository).
 
 For packages that already exist, GitHub's package page also has a "Connect repository" action, which links a
 user-scoped package to a repository without a rebuild. For future pushes, the `org.opencontainers.image.source`
@@ -285,6 +269,5 @@ carries it (checked 2026-12-14, all four).
 python3 scripts/containers.py list          # what the rule derives today, with the tags it would push
 python3 scripts/containers.py lint          # every image: line, and whether it agrees with the rule
 microk8s kubectl -n <ns> get deploy -o jsonpath='{range..items[*]}{.metadata.name}{" "}{.spec.template.spec.containers[*].image}{"\n"}{end}'
-# registry, with the cluster's own pull credential: /tmp/reg_probe.py in this session's scratch, or the
-# curl forms above
+# registry reads: /tmp/reg_probe.py in this session's scratch, or the curl forms in the local note
 ```
