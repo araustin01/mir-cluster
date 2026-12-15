@@ -64,18 +64,23 @@ know their names.
 
 ## The build workflow
 
-`.github/workflows/build.yml` (named `build`):
+`.github/workflows/build.yml` (named `build`) carries wiring and a short header only. The reasoning
+lives here on purpose: an operator reading a YAML file should not have to read an essay to change a
+step, and the same argument should not exist in two places that can disagree.
 
 | Trigger | Selects | Builds | Publishes |
 | --- | --- | --- | --- |
 | `pull_request` → master | everything under `containers/` | yes | **no** |
 | `push` → master | everything under `containers/` | yes | per reference, asked of the registry |
-| `workflow_dispatch` | everything under `containers/` | yes | same as a push to master |
+| `workflow_dispatch` | everything under `containers/` | yes | only if the dispatched ref **is** the default branch |
 
 A pull request has to build before it can merge, and nothing reaches the registry except a commit that
 actually reached master: a PR may not move `latest`, and an unmerged commit may not claim a tag at all.
 That policy is stated once, in a step called `may push?`. Whether a *particular* reference needs a push
 is a different question, and it is asked of the registry, per tag, by `containers.py build --push`.
+`may push?` also tightened on 2026-12-15: a `workflow_dispatch` used to publish from whatever ref it was
+dispatched from, which could move `latest` for a commit that had not reached the default branch. Now a
+dispatch publishes only from the default branch, like a push.
 
 The build itself is conditional on nothing. There is no `paths:` filter and no revision range anywhere in
 the workflow; both were removed on 2026-12-15, after they were mistaken for a broken publish twice in two
@@ -95,14 +100,19 @@ titled `matrix.service` because an unevaluated matrix never fills in a job name.
 so nothing was published. A run no longer has that state: it either pushes, or says in the log which
 references it left alone.
 
-What the publish decision is, in the script (`build --push`):
+What the publish decision is, in the script (`build --push`). There are two kinds of reference, so there
+are two questions:
 
 ```
-GET /v2/<name>/manifests/<tag>       with a token minted from $GITHUB_TOKEN
-200 + Docker-Content-Digest  ->  skip <ref>: already published (digest sha256:…)
-404 MANIFEST_UNKNOWN, 404 NAME_UNKNOWN, other 404
-                             ->  docker push <ref>
-anything else                ->  push <ref>: the registry did not answer (…), publishing anyway
+a commit tag is an identity.  GET /v2/<name>/manifests/<tag>, with a token minted from $GITHUB_TOKEN
+  200 + Docker-Content-Digest    ->  skip <ref>: already published (digest sha256:…)
+  404 MANIFEST_UNKNOWN, 404 NAME_UNKNOWN, other 404
+                                 ->  docker push <ref>
+  anything else                  ->  push <ref>: the registry did not answer (…), publishing anyway
+
+`latest` is a pointer, not an identity: it has no "already has this" answer. It is asked about the
+build instead — publish it when this run's commit tag was published, leave it where it is when that
+tag was already there.
 ```
 
 A non-answer never becomes "already published". A publish nobody needed costs a duplicate tag; a publish
@@ -111,6 +121,37 @@ notices. `--push-always` skips the question entirely; `--dry-run --push` runs th
 plan without building or pushing; `published <service>` prints the same answer as a report, and the
 workflow's last step is that step, so a run that published ends on the registry's own statement about the
 tag it wrote.
+
+**Why the moving tag needs its own question — measured the morning that was fixed.** The first version
+asked the identity question of both refs. Three publishes later the registry reported `e7685098f637` at
+`sha256:00637c3a9e02…`, `51d9df9dcf8c` at `sha256:d72073bb2c29…`, and `latest` still at
+`sha256:00637c3a9e02…`: a moving tag always "exists", so it was skipped forever and never followed the
+default branch. The Minecraft deployments name `latest`, so the newest build was exactly the one the
+cluster would not have got.
+
+**And why "compare the image hash" does not replace this** — the other half of the same measurement.
+Those two images are **not** the same bytes: one Dockerfile, no change under `containers/`, two commits,
+two digests. The base tag (`openjdk:22-jdk-slim-bookworm`) and the `apt-get install` layers both move
+over time, so an unchanged service still builds a new image. A digest comparison would have skipped
+neither publish; it can only avoid re-pushing a tag that already exists. That is the state of the open
+idea "compare the built image digest, not the input hash": making it real starts with making builds
+reproducible — base image pinned by digest, apt versions pinned — which is a different change.
+
+**What the rule produces, stated plainly.** Every commit that reaches the default branch gets its own
+tag — including one that touched nothing under `containers/` — and `latest` moves to it. Provenance per
+commit is what the SHA tag is for; `latest` is what the manifests pull. A re-run of a commit that is
+already published publishes nothing. The five cases, run from this box against the live registry on
+2026-12-15 with `--dry-run`, so nothing was built or pushed:
+
+```
+already-published commit, default branch -> SKIP <sha>: already published (digest …)
+                                           SKIP latest: this build is already published
+never-built commit, default branch       -> PUSH <sha>: MANIFEST_UNKNOWN
+                                           PUSH latest: this build is new (names the digest it replaces)
+a pull request ref                       -> only the commit tag is derived; `latest` never appears
+no --push at all                         -> SKIP <sha>: not a publish for this event
+--push-always                            -> both pushed, the registry is not asked
+```
 
 **What the registry answers, measured 2026-12-15** from this box, with the credential the cluster Secret
 carries, pushing nothing: `araustin01/mir-registry:mc-smp` → 200 with

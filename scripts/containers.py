@@ -34,22 +34,36 @@ Subcommands:
                             --base answers with every service, which is what a run that builds
                             everything passes.
   build [--push] [--push-always] [--sha S --ref REF] SERVICE [SERVICE...]
-                            docker build, then publish. `--push` asks the registry about each ref
-                            first and skips one it already has; `--push-always` pushes regardless.
+                            docker build, then publish: a commit tag only if the registry does not
+                            have it, and the default-branch tag when this build is new.
+                            `--push-always` pushes regardless.
   published [--sha S --ref REF] SERVICE [SERVICE...]
                             what the registry holds for the refs this build would push. A report;
                             it decides nothing and its exit code means nothing.
   lint                      flag any `image:` line in the manifests that does not name a
                             package this convention would produce
 
-Publishing is decided by asking the registry, not by looking at what changed: `--push` publishes a
-ref the registry does not already have and leaves one it does. What is compared is the **ref**, not
-the image bytes — a plain `docker build` cannot know its own manifest digest before pushing, and the
-thing worth avoiding is republishing a commit that was already published. Because the ref is the
-short SHA of the commit that built it, that reads as: every commit on the default branch gets a
-package, and re-running the same commit does not push again. A merge commit has its own SHA, so it
-publishes even when it changed no file — that is the case a path filter got wrong, where a merge
-whose tree matched the push before it built nothing and published nothing.
+Publishing is decided by asking the registry, not by looking at what changed, and the two kinds of
+ref get asked different questions.
+
+A **commit tag** is an identity: the registry either has it or has it not. `--push` publishes the ones
+it does not have and leaves the ones it has; a registry that fails to answer is treated as "does not
+have", because silently dropping a package is the worse mistake. The tag is the short SHA of the
+commit that built it, so every commit on the default branch gets a package and re-running a commit
+does not push again. A merge commit has its own SHA, so it publishes even when it changed no file --
+that is the case a path filter got wrong.
+
+A **default-branch tag** (`latest`) is a pointer, not an identity: there is no "already has this"
+answer for it, so it moves when this run's build is new and stays where it is when it is not. Ask it
+the identity question and it pins itself to the first image ever pushed -- measured on 2026-12-15,
+where `latest` sat at its first digest through two later publishes while new commit tags accumulated
+beside it.
+
+Note that two builds of unchanged files are not the same image: the base tag and the `apt-get`
+layers both move over time, so an unchanged service still yields a new digest (measured: one
+Dockerfile, two commits, `sha256:00637c3a…` and `sha256:d72073bb…`). A digest comparison therefore
+cannot replace the per-ref question; it can only avoid exact re-pushes. Tracker item: "compare the
+built image digest, not the input hash" stays open, and this measurement is why.
 
 A push can still be forced: `--push-always` skips the question entirely.
 """
@@ -57,6 +71,7 @@ import argparse, base64, json, os, re, subprocess, sys, urllib.error, urllib.req
 
 BUILD_BASES = ('Dockerfile', 'Containerfile')
 CONTAINERS = 'containers'
+LATEST = 'latest'                      # the moving ref, as opposed to a commit tag
 
 
 def git(*args, check=True):
@@ -134,7 +149,7 @@ def tags_for(sha, ref, explicit_default):
     branch, want = branch_of(ref), default_branch(explicit_default)
     is_default = branch and (branch == want if want else branch in ('master', 'main'))
     if is_default:
-        tags.append('latest')
+        tags.append(LATEST)
     return tags
 
 
@@ -400,6 +415,46 @@ def cmd_list(a):
         print('no service directories found under %s/ (a service = a tracked Dockerfile)' % CONTAINERS)
 
 
+def plan_pushes(targets, a, secret):
+    """What to do with each ref this build produced, as (ref, 'push'|'skip', reason).
+
+    Two questions, because there are two kinds of ref. A commit tag is an identity, so the registry
+    either has it or does not; `unknown` is read as "does not have", since a registry that will not
+    answer must not silently cost a package. A default-branch tag is a pointer: it has no "already
+    has this" answer, so it moves when this run's build is new, and stays put when this run only
+    rebuilt something the registry already has.
+    """
+    out, new_build = [], False
+    for repo, tag, ref in targets:
+        if tag == LATEST:
+            continue
+        if not a.push:
+            out.append((ref, 'skip', 'not a publish for this event'))
+            continue
+        if a.push_always:
+            out.append((ref, 'push', 'forced by --push-always, the registry is not asked'))
+            new_build = True
+            continue
+        state, detail = ref_state(repo, tag, secret)
+        if state == 'present':
+            out.append((ref, 'skip', 'already published (%s)' % detail))
+        else:
+            out.append((ref, 'push', detail + ('' if state != 'unknown' else
+                                              '; the registry did not answer, publishing anyway')))
+            new_build = True
+    for repo, tag, ref in targets:
+        if tag != LATEST:
+            continue
+        if not a.push:
+            out.append((ref, 'skip', 'not a publish for this event'))
+        elif new_build:
+            _, detail = ref_state(repo, tag, secret)
+            out.append((ref, 'push', 'this build is new; the tag points to %s today' % detail))
+        else:
+            out.append((ref, 'skip', 'this build is already published; the moving tag stays where it is'))
+    return out
+
+
 def cmd_build(a):
     svcs = {s['service']: s for s in services()}
     tags = tags_for(a.sha, a.ref, a.default_branch)
@@ -419,32 +474,20 @@ def cmd_build(a):
             build += ['-t', ref]
         build += [s['context']]
         print(' '.join(build))
+        # asked before the build even in a dry run: it is a read, and a plan is only worth
+        # reading if it also names the push the registry would veto
+        plan = plan_pushes(targets, a, secret)
         if a.dry_run:
-            # the probe runs in a dry run too: it is a read, and the plan is only worth reading if
-            # it also names the push the registry would veto
-            for repo, tag, ref in targets:
-                if not a.push:
-                    print('no push: %s is not a publish' % ref)
-                    continue
-                if a.push_always:
-                    print('push %s: forced by --push-always, the registry is not asked' % ref)
-                    continue
-                state, detail = ref_state(repo, tag, secret)
-                print('%-4s %s: %s' % ('push' if state != 'present' else 'SKIP', ref, detail))
+            for ref, verb, why in plan:
+                print('%-4s %s: %s' % ('PUSH' if verb == 'push' else 'SKIP', ref, why))
             continue
         subprocess.run(build, check=True)
-        if a.push:
-            for repo, tag, ref in targets:
-                if not a.push_always:
-                    state, detail = ref_state(repo, tag, secret)
-                    if state == 'present':
-                        print('skip %s: already published (%s)' % (ref, detail))
-                        continue
-                    if state == 'unknown':
-                        print('push %s: the registry did not answer (%s), publishing anyway'
-                              % (ref, detail))
-                print('docker push %s' % ref)
-                subprocess.run(['docker', 'push', ref], check=True)
+        for ref, verb, why in plan:
+            if verb == 'skip':
+                print('skip %s: %s' % (ref, why))
+                continue
+            print('docker push %s (%s)' % (ref, why))
+            subprocess.run(['docker', 'push', ref], check=True)
 
 
 def cmd_lint(a):
