@@ -208,26 +208,63 @@ def get_url(url, headers=None, timeout=20):
         return None, str(exc).encode(), {}
 
 
-def pull_token(repo, secret):
-    """A pull-scoped token for one repository: (token or None, which form answered, detail)."""
-    url = 'https://ghcr.io/token?service=ghcr.io&scope=repository:%s:pull' % repo
+def mint_token(repo, scope, secret):
+    """One scope set, asked of the token endpoint: (token or None, which form answered, the scope
+    that was granted, or why nothing was).
+
+    The response echoes the scope it actually granted. That echo is the only place this answer is
+    written down anywhere: a credential that may pull is not necessarily a credential that may push,
+    and a 404 from a manifest says nothing about the difference. The forms are tried in the order
+    measured here, with the username form last because it is the form `docker login` uses, so a
+    working run keeps using the form that already works for it.
+    """
+    url = 'https://ghcr.io/token?service=ghcr.io&scope=repository:%s:%s' % (repo, scope)
     forms = []
     if secret:
         basic = base64.b64encode(b'oauth:' + secret.encode()).decode()
         forms.append(('basic-oauth', 'Basic ' + basic))
         forms.append(('bearer-raw', 'Bearer ' + secret))
+        user = os.environ.get('GHCR_USER') or os.environ.get('GITHUB_ACTOR')
+        if user:
+            pair = base64.b64encode(('%s:%s' % (user, secret)).encode()).decode()
+            forms.append(('basic-user', 'Basic ' + pair))
     forms.append(('anonymous', None))
     tried = []
     for how, hdr in forms:
         code, body, _ = get_url(url, {'Authorization': hdr} if hdr else None)
         if code == 200:
-            tok = json.loads(body or b'{}').get('token')
-            if tok:
-                return tok, how, 'minted'
+            data = json.loads(body or b'{}')
+            if data.get('token'):
+                return data['token'], how, data.get('scope') or 'the endpoint echoed no scope'
             tried.append('%s returned no token' % how)
         else:
             tried.append('%s: %s' % (how, code if code else 'unreachable'))
     return None, 'none', '; '.join(tried)
+
+
+def pull_token(repo, secret):
+    """A pull-scoped token for one repository: (token or None, which form answered, detail)."""
+    tok, how, granted = mint_token(repo, 'pull', secret)
+    if tok:
+        return tok, how, 'minted %s' % granted
+    return None, 'none', granted
+
+
+def post_url(url, headers=None, timeout=20):
+    """POST with an empty body, and hand back (status, body, headers).
+
+    `POST <repo>/blobs/uploads/` is the first write a push attempts. Asked on its own it says
+    whether the registry refuses writes at all, and its error body names the reason. A session that
+    is never completed creates no blob, no tag and no version.
+    """
+    req = urllib.request.Request(url, data=b'', method='POST', headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.getcode(), r.read(), ci(r.headers)
+    except urllib.error.HTTPError as e:                  # a real response: 401/403 and friends
+        return e.code, e.read() or b'', ci(e.headers)
+    except Exception as exc:                             # DNS, TLS, timeout: not an answer
+        return None, str(exc).encode(), {}
 
 
 def ref_state(repo, tag, secret=None):
@@ -279,6 +316,48 @@ def cmd_published(a):
         for repo, tag, ref in targets_for(svcs[name], tags):
             state, detail = ref_state(repo, tag, secret)
             print('%-58s %-8s %s' % (ref, state.upper(), detail))
+    return 0
+
+
+def cmd_probe(a):
+    """Ask the registry what this credential is allowed to do, and let it answer in its own words.
+    Decides nothing, writes nothing.
+
+    Three questions, kept apart because a run that can read is not a run that can write, and the
+    failure mode we are chasing answers only `denied`:
+
+      * can this credential even see the repository, and what tags does it hold;
+      * does the token endpoint grant `pull`, and separately `pull,push` — the granted scope comes
+        back in the response, which is the only place that distinction exists;
+      * does the registry accept the first write a push makes, and if not, in what words.
+    """
+    svcs = {s['service']: s for s in services()}
+    secret = pull_secret()
+    print('credential: %s'
+          % ('from the environment, %d characters, not printed' % len(secret) if secret
+             else 'none in the environment: the endpoint will only be asked anonymously'))
+    for name in a.services:
+        if name not in svcs:
+            sys.exit('not a service under %s/: %s (see `list`)' % (CONTAINERS, name))
+        repo = '%s/%s' % (svcs[name]['owner'], svcs[name]['package'])
+        print('%s -> ghcr.io/%s' % (name, repo))
+        for scope in ('pull', 'pull,push'):
+            tok, how, granted = mint_token(repo, scope, secret)
+            if not tok:
+                print('  asked "%s": no token (%s: %s)' % (scope, how, granted))
+                continue
+            print('  asked "%s": %s answered, granted "%s" (token not printed)'
+                  % (scope, how, granted))
+            if scope == 'pull':
+                code, body, _ = get_url('https://ghcr.io/v2/%s/tags/list' % repo,
+                                        {'Authorization': 'Bearer ' + tok})
+            else:
+                code, body, _ = post_url('https://ghcr.io/v2/%s/blobs/uploads/' % repo,
+                                         {'Authorization': 'Bearer ' + tok})
+            what = 'tags: ' if scope == 'pull' else 'the first write of a push, blobs/uploads/: '
+            print('    %sHTTP %s %s' % (what, code if code else 'unreachable',
+                                        (body or b'')[:200].decode(errors='replace')
+                                        .replace('\n', ' ')))
     return 0
 
 
@@ -447,11 +526,13 @@ def main():
     b.add_argument('--dry-run', action='store_true')
     q = sub.add_parser('published', parents=[common])
     q.add_argument('services', nargs='+')
+    r = sub.add_parser('probe', parents=[common])
+    r.add_argument('services', nargs='+')
     sub.add_parser('lint', parents=[common])
 
     a = p.parse_args()
     rc = {'list': cmd_list, 'select': cmd_select, 'build': cmd_build, 'published': cmd_published,
-          'lint': cmd_lint}[a.cmd](a)
+          'probe': cmd_probe, 'lint': cmd_lint}[a.cmd](a)
     sys.exit(rc or 0)
 
 
