@@ -1,0 +1,19 @@
+#!/bin/sh
+# Refuse a commit whose committer email GitHub would map to another account.
+# Why: an author email that resolves elsewhere puts a stranger in this repository's
+# contributor list. The rules and the evidence are in notes/workflow.md ("Commit identity").
+set -u
+allow='^(araustincs@gmail.com|(72994707\+)?araustin01@users\.noreply\.github\.com|dependabot\[bot\]|noreply@github\.com|github-actions@github\.com)$'
+ident=$(git var GIT_COMMITTER_IDENT 2>/dev/null) || {
+  echo "pre-commit: git has no committer identity for this checkout (user.useConfigOnly is set)."; exit 1; }
+email=$(printf '%s\n' "$ident" | sed -n 's/.*<\([^>]*\)>.*/\1/p')
+case "$email" in "") echo "pre-commit: empty committer email"; exit 1;; esac
+if ! printf '%s\n' "$email" | grep -Eq "$allow"; then
+  echo "pre-commit: committer email '$email' is not one of this repository's identities."
+  echo "  expected: araustincs@gmail.com  (or an araustin01 noreply address)"
+  echo "  set it for this checkout only:"
+  echo "    git config user.name Alex && git config user.email araustincs@gmail.com"
+  echo "  to skip this check once: git commit --no-verify"
+  exit 1
+fi
+exit 0
